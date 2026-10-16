@@ -152,6 +152,16 @@ def _execute_open_app(args):
     }
 
 
+def _wait_for_file(filepath, min_size=100, timeout=0.2, interval=0.01):
+    """Comprueba existencia y tamaño del archivo con polling rápido en vez de sleep fijo."""
+    start = time.perf_counter()
+    while time.perf_counter() - start < timeout:
+        if os.path.exists(filepath) and os.path.getsize(filepath) >= min_size:
+            return True
+        time.sleep(interval)
+    return os.path.exists(filepath) and os.path.getsize(filepath) >= min_size
+
+
 def _process_llm_and_tts(text_input, sid):
     """Lógica compartida entre /audio y /text: LLM → TTS → archivo de audio."""
     t_start = time.perf_counter()
@@ -207,8 +217,7 @@ def _process_llm_and_tts(text_input, sid):
         if not tts.process(response_text, tts_mp3):
             return jsonify({"error": "Falló la generación de voz (ElevenLabs)"}), 500
 
-        time.sleep(0.2)
-        if not os.path.exists(tts_mp3) or os.path.getsize(tts_mp3) < 100:
+        if not _wait_for_file(tts_mp3, min_size=100, timeout=0.2):
             return jsonify({"error": "Audio base no generado"}), 500
         t_tts = time.perf_counter() - t_tts_start
 
