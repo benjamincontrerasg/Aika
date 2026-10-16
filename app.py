@@ -20,6 +20,7 @@ from transcriber import Transcriber
 from tts import TTS
 from weather import Weather
 import database
+from rvc_client import rvc_client
 
 # Add file handler for debugging — RotatingFileHandler to prevent unbounded growth.
 file_handler = logging.handlers.RotatingFileHandler(
@@ -70,8 +71,8 @@ _warmup_started = False
 
 
 def warmup_rvc():
-    """Lanza en un hilo de fondo una conversión RVC de un audio corto generado con ffmpeg
-    para que los modelos queden en la caché del sistema. No bloquea ni rompe el arranque."""
+    """Lanza en un hilo de fondo el inicio del worker RVC y una conversión de prueba
+    para que los modelos y rmvpe queden en la caché del sistema/GPU. No bloquea ni rompe el arranque."""
     global _warmup_started
     if not config.USE_RVC or _warmup_started or "unittest" in sys.modules:
         return
@@ -82,27 +83,19 @@ def warmup_rvc():
         warmup_wav = os.path.join(config.TEMP_DIR, f"{warmup_id}_in.wav")
         warmup_out = os.path.join(config.TEMP_DIR, f"{warmup_id}_out.wav")
         try:
+            logger.info("Precalentamiento RVC: iniciando worker persistente...")
+            rvc_client.start()
             logger.info("Precalentamiento RVC: generando audio corto con ffmpeg...")
             subprocess.run(
                 ["ffmpeg", "-y", "-f", "lavfi", "-i", "anullsrc=r=16000:cl=mono", "-t", "0.5", warmup_wav],
                 check=True, capture_output=True, creationflags=CREATE_NO_WINDOW
             )
-            logger.info("Precalentamiento RVC: ejecutando infer_cli.py...")
-            cmd = [
-                config.RVC_PYTHON, config.RVC_INFER_CLI,
-                "--f0up_key", config.RVC_F0_UP_KEY,
-                "--input_path", warmup_wav,
-                "--index_path", config.RVC_INDEX_PATH,
-                "--f0method", config.RVC_F0_METHOD,
-                "--opt_path", warmup_out,
-                "--model_name", config.RVC_MODEL_FILENAME,
-                "--device", config.RVC_DEVICE,
-            ]
-            res = subprocess.run(cmd, cwd=config.RVC_PATH, capture_output=True, text=True, creationflags=CREATE_NO_WINDOW)
-            if res.returncode == 0:
-                logger.info("Precalentamiento RVC completado con éxito.")
+            logger.info("Precalentamiento RVC: ejecutando inferencia de calentamiento...")
+            ok = rvc_client.convert(warmup_wav, warmup_out)
+            if ok:
+                logger.info("Precalentamiento RVC completado con éxito (worker y rmvpe calientes).")
             else:
-                logger.warning("Precalentamiento RVC no completó con éxito (código %s): %s", res.returncode, res.stderr)
+                logger.warning("Precalentamiento RVC no completó con éxito la conversión de prueba.")
         except Exception as e:
             logger.warning("Precalentamiento RVC falló o fue omitido: %s", e)
         finally:
@@ -292,26 +285,16 @@ def _process_llm_and_tts(text_input, sid):
         )
         t_ffmpeg = time.perf_counter() - t_ffmpeg_start
 
-        # RVC
+        # RVC (Worker persistente con fallback automático a infer_cli.py)
         t_rvc_start = time.perf_counter()
-        cmd = [
-            config.RVC_PYTHON, config.RVC_INFER_CLI,
-            "--f0up_key", config.RVC_F0_UP_KEY,
-            "--input_path", input_wav,
-            "--index_path", config.RVC_INDEX_PATH,
-            "--f0method", config.RVC_F0_METHOD,
-            "--opt_path", output_wav,
-            "--model_name", config.RVC_MODEL_FILENAME,
-            "--device", config.RVC_DEVICE,
-        ]
-        result = subprocess.run(cmd, cwd=config.RVC_PATH, capture_output=True, text=True, creationflags=CREATE_NO_WINDOW)
+        rvc_ok = rvc_client.convert(input_wav, output_wav)
         t_rvc = time.perf_counter() - t_rvc_start
 
-        if result.returncode == 0 and os.path.exists(output_wav):
+        if rvc_ok and os.path.exists(output_wav):
             os.replace(output_wav, static_response)
             return _build_response()
 
-        logger.error("RVC falló: %s", result.stderr)
+        logger.error("RVC no pudo procesar el audio (falló worker y fallback)")
         return jsonify({"error": "RVC no pudo procesar el audio"}), 500
 
     except subprocess.CalledProcessError as e:
