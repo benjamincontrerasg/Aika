@@ -27,6 +27,7 @@ class LLM:
             api_key=config.ANTHROPIC_API_KEY,
         )
         self.model = config.LLM_MODEL
+        self.max_tokens = getattr(config, "LLM_MAX_TOKENS", 1024)
 
     def get_tools(self):
         return [
@@ -94,7 +95,7 @@ class LLM:
                 system=system,
                 messages=messages,
                 tools=self.get_tools(),
-                max_tokens=1024,
+                max_tokens=self.max_tokens,
             )
 
             # Collect all tool_use blocks from this response
