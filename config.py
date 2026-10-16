@@ -49,6 +49,7 @@ WEATHER_API_KEY = os.getenv("WEATHER_API_KEY")
 LLM_MODEL = os.getenv("LLM_MODEL", "claude-sonnet-4-20250514")
 WHISPER_MODEL = os.getenv("WHISPER_MODEL", "whisper-large-v3-turbo")
 ELEVENLABS_VOICE_ID = os.getenv("ELEVENLABS_VOICE_ID", "EXAVITQu4vr4xnSDxMaL")
+ELEVENLABS_MODEL = os.getenv("ELEVENLABS_MODEL", "eleven_multilingual_v2")
 
 # --- TTS Provider ---
 # "elevenlabs" (default, requiere API key) | "kokoro" (local, sin internet)
