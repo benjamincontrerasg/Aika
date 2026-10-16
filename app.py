@@ -154,6 +154,7 @@ def _execute_open_app(args):
 
 def _process_llm_and_tts(text_input, sid):
     """Lógica compartida entre /audio y /text: LLM → TTS → archivo de audio."""
+    t_start = time.perf_counter()
     history = database.get_history(sid)
     req_id = uuid.uuid4().hex
     input_wav = os.path.join(config.TEMP_DIR, f"{req_id}_input.wav")
@@ -162,6 +163,7 @@ def _process_llm_and_tts(text_input, sid):
     static_response = os.path.join(config.STATIC_DIR, f"{req_id}_response.wav")
 
     # 1. LLM — generic tool loop: keeps calling the API while there are tool_use blocks.
+    t_llm_start = time.perf_counter()
     llm_instance = LLM(history)
     try:
         response_text = llm_instance.run_tool_loop(text_input, TOOL_EXECUTORS)
@@ -169,33 +171,66 @@ def _process_llm_and_tts(text_input, sid):
     except Exception:
         logger.exception("Error al procesar el LLM")
         response_text = "Se me trabó el cerebro, repite lo que dijiste."
+    t_llm = time.perf_counter() - t_llm_start
 
     database.save_message(sid, "user", text_input)
     database.save_message(sid, "assistant", response_text)
 
+    t_tts = 0.0
+    t_ffmpeg = 0.0
+    t_rvc = 0.0
+
+    def _build_response():
+        t_total = time.perf_counter() - t_start
+        timings = {
+            "llm": round(t_llm, 2),
+            "tts": round(t_tts, 2),
+            "ffmpeg": round(t_ffmpeg, 2),
+            "rvc": round(t_rvc, 2),
+            "total": round(t_total, 2),
+        }
+        logger.info(
+            "Timings: llm=%.2fs, tts=%.2fs, ffmpeg=%.2fs, rvc=%.2fs, total=%.2fs",
+            timings["llm"], timings["tts"], timings["ffmpeg"], timings["rvc"], timings["total"]
+        )
+        return jsonify({
+            "result": "ok",
+            "text": response_text,
+            "user_text": text_input,
+            "file": f"/static/{req_id}_response.wav",
+            "timings": timings,
+        })
+
     # 2. Texto a voz (ElevenLabs)
     try:
+        t_tts_start = time.perf_counter()
         if not tts.process(response_text, tts_mp3):
             return jsonify({"error": "Falló la generación de voz (ElevenLabs)"}), 500
 
         time.sleep(0.2)
         if not os.path.exists(tts_mp3) or os.path.getsize(tts_mp3) < 100:
             return jsonify({"error": "Audio base no generado"}), 500
+        t_tts = time.perf_counter() - t_tts_start
 
         if not config.USE_RVC:
+            t_ffmpeg_start = time.perf_counter()
             subprocess.run(
                 ["ffmpeg", "-y", "-i", tts_mp3, static_response],
                 check=True, capture_output=True, creationflags=CREATE_NO_WINDOW
             )
-            return jsonify({"result": "ok", "text": response_text, "user_text": text_input, "file": f"/static/{req_id}_response.wav"})
+            t_ffmpeg = time.perf_counter() - t_ffmpeg_start
+            return _build_response()
 
         # ffmpeg: convertir a WAV 16kHz mono para RVC
+        t_ffmpeg_start = time.perf_counter()
         subprocess.run(
             ["ffmpeg", "-y", "-i", tts_mp3, "-ar", "16000", "-ac", "1", input_wav],
             check=True, capture_output=True, creationflags=CREATE_NO_WINDOW
         )
+        t_ffmpeg = time.perf_counter() - t_ffmpeg_start
 
         # RVC
+        t_rvc_start = time.perf_counter()
         cmd = [
             config.RVC_PYTHON, config.RVC_INFER_CLI,
             "--f0up_key", config.RVC_F0_UP_KEY,
@@ -207,10 +242,11 @@ def _process_llm_and_tts(text_input, sid):
             "--device", config.RVC_DEVICE,
         ]
         result = subprocess.run(cmd, cwd=config.RVC_PATH, capture_output=True, text=True, creationflags=CREATE_NO_WINDOW)
+        t_rvc = time.perf_counter() - t_rvc_start
 
         if result.returncode == 0 and os.path.exists(output_wav):
             os.replace(output_wav, static_response)
-            return jsonify({"result": "ok", "text": response_text, "user_text": text_input, "file": f"/static/{req_id}_response.wav"})
+            return _build_response()
 
         logger.error("RVC falló: %s", result.stderr)
         return jsonify({"error": "RVC no pudo procesar el audio"}), 500
