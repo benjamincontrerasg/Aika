@@ -1,0 +1,129 @@
+# Icata-Bot (AV-RVC)
+
+Asistente de voz con actitud: graba tu voz en el navegador → transcribe con Groq Whisper →
+responde con Anthropic Claude (con function calling para clima y abrir apps) →
+genera voz con ElevenLabs → (opcional) le cambia la voz con RVC.
+
+## Instalación
+
+```bash
+python -m venv venv
+# Windows:
+venv\Scripts\activate
+# Linux/Mac:
+source venv/bin/activate
+
+pip install -r requirements.txt
+```
+
+Necesitas también [ffmpeg](https://ffmpeg.org/download.html) instalado y disponible en el PATH.
+
+## Configuración
+
+```bash
+cp .env.example .env
+```
+
+Completa `ANTHROPIC_API_KEY`, `GROQ_API_KEY` y `ELEVENLABS_API_KEY` (obligatorias) y
+`WEATHER_API_KEY` (opcional, solo si quieres la función de clima). Todas las opciones
+de `.env.example` están comentadas.
+
+### Seguridad
+
+- **API Key**: Si configuras `API_KEY` en tu `.env`, todos los requests a `/audio` y
+  `/text` requerirán el header `X-API-Key`. La UI inyecta la clave automáticamente.
+  Si lo dejas vacío, la auth se desactiva (uso local sin fricción).
+  > **Nota Importante:** En `recorder.html`, la API Key se inyecta en un `<meta name="api-key">` para que el frontend pueda usarla. Esto sirve para frenar bots automatizados de forma básica, pero es visible en el código fuente. No es una barrera real si expones este servicio en una red pública de internet.
+- **Rate Limiting**: `RATE_LIMIT` controla cuántos requests por IP se permiten en
+  `/audio` y `/text` (default: `10/minute`). Configurable con formato de `flask-limiter`.
+
+### Modelos y Versiones
+
+- **LLM_MODEL**: Por defecto apunta a un snapshot fijo (ej. `claude-sonnet-4-20250514`). Estos snapshots quedan obsoletos con el tiempo. Si quieres estar siempre en el modelo más nuevo de Claude u otro proveedor, te recomendamos revisar y actualizar periódicamente esta variable en tu archivo `.env`.
+
+### TTS con Kokoro (local, sin internet)
+
+Por defecto Aika usa ElevenLabs (requiere API key). Si prefieres una alternativa
+**100% local y sin costo**, puedes usar [Kokoro TTS](https://github.com/hexgrad/kokoro):
+
+1. Instala las dependencias:
+   ```bash
+   pip install kokoro soundfile
+   ```
+2. Instala [espeak-ng](https://github.com/espeak-ng/espeak-ng/releases):
+   - **Windows**: descarga `espeak-ng-X64.msi` de la página de releases, instálalo,
+     y agrega `C:\Program Files\eSpeak NG` al `PATH` del sistema.
+   - **Linux**: `sudo apt-get install espeak-ng`
+   - **Mac**: `brew install espeak-ng`
+3. En tu `.env`, configura:
+   ```
+   TTS_PROVIDER=kokoro
+   ```
+4. **Primera ejecución**: Kokoro descargará automáticamente el modelo (~80 MB) desde
+   Hugging Face. Las ejecuciones siguientes usan la caché local.
+
+Voces disponibles para español (`KOKORO_LANG=e`):
+| Voz        | Género    | Notas                    |
+|------------|-----------|--------------------------|
+| `ef_dora`  | Femenina  | **Default** — recomendada |
+| `em_alex`  | Masculina |                          |
+| `em_santa` | Masculina |                          |
+
+Para cambiar la voz o velocidad:
+```
+KOKORO_VOICE=em_alex
+KOKORO_SPEED=1.2
+```
+
+### Conversión de voz con RVC (opcional)
+
+Por defecto `USE_RVC=false`: el asistente responde directo con la voz de
+ElevenLabs, sin pasar por RVC. Esto funciona en cualquier sistema operativo
+sin instalar nada extra.
+
+Si quieres el efecto de voz de Icata con RVC:
+
+1. Instala [RVC WebUI](https://github.com/RVC-Project/Retrieval-based-Voice-Conversion-WebUI)
+   (solo probado en Windows).
+2. Coloca tu modelo entrenado (`.pth` + `.index`) en `assets/weights/` dentro de esa carpeta.
+3. En tu `.env`, pon `USE_RVC=true` y ajusta `RVC_PATH`, `RVC_MODEL_FILENAME`,
+   `RVC_DEVICE` (`cpu` o `cuda:0` si tienes GPU) según tu instalación.
+
+## Correr el servidor
+
+```bash
+python app.py
+```
+
+Abre `http://127.0.0.1:5000`. Puedes:
+- **Mantener** presionado el botón del micrófono para grabar (push-to-talk)
+- **Cambiar a modo toggle** haciendo click en el texto debajo de los controles
+- Usar la **barra espaciadora** como atajo para grabar/parar
+- Escribir en el campo de texto y presionar Enter o "Enviar"
+
+## Características
+
+- 🎙️ Grabación de voz con visualizador de audio en tiempo real
+- 💬 Chat con historial persistente (SQLite) por sesión de navegador
+- 🌤️ Consulta de clima (con WeatherAPI)
+- 💻 Abrir apps del escritorio (Steam, Brave, VSCode, etc.)
+- 🔒 Autenticación por API Key y rate limiting configurables
+- 🎨 Interfaz con identidad visual de Icata (minimal dark con actitud)
+- ♿ Accesibilidad: aria-labels, modo toggle, atajo de teclado
+- 🧹 Auto-limpieza de archivos de audio temporales
+
+## Compartir el Proyecto
+
+Si deseas comprimir y compartir este proyecto con otra persona, **evita crear un archivo ZIP manualmente**. El proyecto incluye la base de datos `chat_history.db` (que puede contener información privada) y carpetas pesadas como `venv/` y `build/` que ocuparán mucho espacio.
+
+Usa el script `export_source.bat` que viene incluido, o ejecuta en tu terminal:
+```bash
+git archive -o Aika_source.zip HEAD
+```
+Esto creará un `.zip` limpio y ligero solo con el código fuente necesario, respetando las exclusiones del `.gitignore`.
+
+## Ideas para seguir mejorando
+
+- Server-Sent Events para feedback de progreso granular (transcribiendo → pensando → generando voz).
+- Dockerizar el servicio para que el setup no dependa tanto del sistema operativo.
+- Tests automatizados para `weather.py` y `pc_command.py`.

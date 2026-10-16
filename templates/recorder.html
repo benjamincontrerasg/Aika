@@ -1,0 +1,1309 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Aika — Tu asistente con actitud</title>
+    <meta name="description" content="Aika: asistente de voz. Habla o escribe, y Aika te responde con actitud.">
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Baloo+2:wght@800&family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@500;700&display=swap" rel="stylesheet">
+    <link rel="icon" type="image/png" href="/static/logo.png">
+    <!-- VAD Dependencies -->
+    <script src="https://cdn.jsdelivr.net/npm/onnxruntime-web/dist/ort.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@ricky0123/vad-web@0.0.7/dist/bundle.min.js"></script>
+    {% if api_key %}
+    <meta name="api-key" content="{{ api_key }}">
+    {% endif %}
+    <style>
+        /* ============================
+           DESIGN SYSTEM — Aika Kawaii
+           Peluche kawaii con boca sucia
+           ============================ */
+
+        :root {
+            /* Palette — Light Mode */
+            --bg-base: #f2e9f4;
+            --bg-panel: #fbf7fc;
+            --bg-chat: #f6eef8;
+            --bg-input: #ffffff;
+            
+            --lavender: #b6a0d9;
+            --lavender-deep: #8a70b8;
+            --lavender-dim: rgba(182, 160, 217, 0.16);
+            --lavender-glow: rgba(138, 112, 184, 0.35);
+            
+            --coral: #d9495a;
+            --coral-soft: #c24455;
+            --coral-dim: rgba(217, 73, 90, 0.12);
+            
+            --silver: #a49bbd;
+            
+            /* WCAG AA compliant text colors */
+            --text-primary: #3c2f47;
+            --text-secondary: #6b5a82;
+            --text-muted: #7d6e96;
+            
+            --border: rgba(60, 47, 71, 0.12);
+            --border-hard: rgba(60, 47, 71, 0.20);
+
+            /* Fabric / plush texture */
+            --fabric-bg: url("data:image/svg+xml,%3Csvg width='40' height='40' viewBox='0 0 40 40' xmlns='http://www.w3.org/2000/svg'%3E%3Cg fill='%239882b8' fill-opacity='0.04'%3E%3Cpath d='M0 0h20v20H0zM20 20h20v20H20z'/%3E%3C/g%3E%3C/svg%3E");
+            --stitch-color: rgba(138, 112, 184, 0.25);
+
+            /* Typography */
+            --font-display: 'Baloo 2', sans-serif;
+            --font-tech: 'JetBrains Mono', monospace;
+            --font-body: 'Inter', sans-serif;
+
+            /* Transitions */
+            --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+        }
+
+        /* ============================
+           DARK MODE
+           ============================ */
+        @media (prefers-color-scheme: dark) {
+            :root {
+                --bg-base: #1a1424;
+                --bg-panel: #211a2e;
+                --bg-chat: #1e1729;
+                --bg-input: #2a2238;
+                
+                --lavender: #9b85c4;
+                --lavender-deep: #b8a0db;
+                --lavender-dim: rgba(155, 133, 196, 0.15);
+                --lavender-glow: rgba(155, 133, 196, 0.25);
+                
+                --coral: #e5616f;
+                --coral-soft: #cf5563;
+                --coral-dim: rgba(229, 97, 111, 0.15);
+                
+                --silver: #6e6488;
+                
+                --text-primary: #e8e0f0;
+                --text-secondary: #b0a3c5;
+                --text-muted: #8f82a8;
+                
+                --border: rgba(200, 180, 230, 0.10);
+                --border-hard: rgba(200, 180, 230, 0.18);
+
+                --fabric-bg: url("data:image/svg+xml,%3Csvg width='40' height='40' viewBox='0 0 40 40' xmlns='http://www.w3.org/2000/svg'%3E%3Cg fill='%239882b8' fill-opacity='0.06'%3E%3Cpath d='M0 0h20v20H0zM20 20h20v20H20z'/%3E%3C/g%3E%3C/svg%3E");
+                --stitch-color: rgba(155, 133, 196, 0.20);
+            }
+        }
+
+        * { margin: 0; padding: 0; box-sizing: border-box; }
+
+        body {
+            font-family: var(--font-body);
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            height: 100vh;
+            background-color: var(--bg-base);
+            background-image: var(--fabric-bg);
+            color: var(--text-primary);
+        }
+
+        /* ============================
+           LAYOUT
+           ============================ */
+        .container {
+            display: flex;
+            flex-direction: column;
+            background: var(--bg-panel);
+            width: 95%;
+            max-width: 520px;
+            height: 94vh;
+            border-radius: 32px;
+            box-shadow: 0 30px 70px rgba(138, 112, 184, 0.22);
+            overflow: hidden;
+            position: relative;
+            /* Subtle fabric overlay on the panel */
+            background-image: var(--fabric-bg);
+        }
+
+        /* ============================
+           HEADER & ZIPPER
+           ============================ */
+        .header {
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            gap: 12px;
+            padding: 24px 20px 16px;
+            flex-shrink: 0;
+            background: var(--bg-panel);
+        }
+
+        .header-avatar {
+            width: 48px;
+            height: 48px;
+            border-radius: 16px;
+            object-fit: cover;
+            border: 2px solid var(--lavender);
+            transition: transform 0.3s var(--ease-out);
+        }
+
+        .header-avatar:hover {
+            transform: rotate(-8deg) scale(1.1);
+        }
+
+        /* Orejitas de conejo */
+        h1 {
+            font-family: var(--font-display);
+            font-weight: 800;
+            font-size: 2.2rem;
+            color: var(--lavender-deep);
+            line-height: 1;
+            position: relative;
+            margin-top: 12px; /* espacio para orejas */
+        }
+        
+        h1::before, h1::after {
+            content: '';
+            position: absolute;
+            top: -20px;
+            width: 14px;
+            height: 32px;
+            background: var(--lavender);
+            border-radius: 50%;
+            z-index: -1;
+            box-shadow: inset 0 -4px 0 var(--coral-dim);
+        }
+
+        h1::before {
+            left: 10px;
+            transform: rotate(-14deg);
+        }
+
+        h1::after {
+            right: 18px;
+            transform: rotate(14deg);
+        }
+
+        h1 .dot {
+            display: none; /* Quitamos el dot del diseño anterior */
+        }
+
+        /* Zipper Divider — stitched seam effect */
+        .zipper-divider {
+            width: 100%;
+            height: 12px;
+            background: repeating-linear-gradient(
+                90deg,
+                var(--silver) 0,
+                var(--silver) 4px,
+                transparent 4px,
+                transparent 8px
+            );
+            position: relative;
+            flex-shrink: 0;
+            opacity: 0.6;
+            /* Stitched border effect */
+            border-top: 2px dashed var(--stitch-color);
+            border-bottom: 2px dashed var(--stitch-color);
+        }
+
+        .zipper-pull {
+            position: absolute;
+            left: 50%;
+            top: 50%;
+            transform: translate(-50%, -50%);
+            width: 12px;
+            height: 18px;
+            background: var(--silver);
+            border-radius: 6px;
+            border: 2px solid var(--bg-panel);
+        }
+
+        /* ============================
+           CHAT WINDOW
+           ============================ */
+        #chat-window {
+            flex: 1;
+            overflow-y: auto;
+            padding: 24px 20px;
+            display: flex;
+            flex-direction: column;
+            gap: 16px;
+            background: var(--bg-chat);
+            background-image: var(--fabric-bg);
+            scroll-behavior: smooth;
+        }
+
+        #chat-window::-webkit-scrollbar { width: 6px; }
+        #chat-window::-webkit-scrollbar-track { background: transparent; }
+        #chat-window::-webkit-scrollbar-thumb { background: var(--text-muted); border-radius: 6px; }
+
+        /* ============================
+           MESSAGE BUBBLES — plush stitching
+           ============================ */
+        .msg-bubble {
+            max-width: 82%;
+            padding: 14px 18px;
+            border-radius: 20px;
+            font-size: 0.95rem;
+            line-height: 1.5;
+            word-wrap: break-word;
+            animation: fadeInUp 0.3s var(--ease-out) both;
+        }
+
+        @keyframes fadeInUp {
+            from { opacity: 0; transform: translateY(10px); }
+            to { opacity: 1; transform: translateY(0); }
+        }
+
+        /* User bubble */
+        .msg-user {
+            align-self: flex-end;
+            background: var(--bg-input);
+            color: var(--text-primary);
+            border-bottom-right-radius: 6px;
+            border: 1px solid var(--border);
+        }
+
+        /* Assistant bubble — stitched border */
+        .msg-assistant {
+            align-self: flex-start;
+            background: linear-gradient(135deg, var(--lavender-dim) 0%, rgba(182,160,217,0.05) 100%);
+            color: var(--text-primary);
+            border-bottom-left-radius: 6px;
+            border: 2px dashed var(--stitch-color);
+            position: relative;
+        }
+
+        /* Aika tag — improved visibility */
+        .msg-assistant .icata-tag {
+            display: block;
+            font-family: var(--font-tech);
+            font-size: 0.7rem;
+            font-weight: 700;
+            color: var(--coral);
+            margin-bottom: 6px;
+            text-transform: uppercase;
+            letter-spacing: 0.08em;
+        }
+
+        /* Error bubble */
+        .msg-error {
+            align-self: center;
+            background: rgba(217, 73, 90, 0.1);
+            color: var(--coral);
+            border: 1px solid var(--coral-dim);
+            border-radius: 16px;
+            font-size: 0.85rem;
+            padding: 10px 18px;
+            text-align: center;
+        }
+
+        /* Tool badge */
+        .tool-badge {
+            display: inline-flex;
+            align-items: center;
+            gap: 4px;
+            font-size: 0.75rem;
+            font-family: var(--font-tech);
+            color: var(--coral);
+            background: var(--coral-dim);
+            border-radius: 8px;
+            padding: 4px 10px;
+            margin-bottom: 8px;
+        }
+
+        /* ============================
+           WELCOME STATE
+           ============================ */
+        .welcome-state {
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            justify-content: center;
+            gap: 16px;
+            padding: 40px 20px;
+            text-align: center;
+            animation: fadeInUp 0.5s var(--ease-out) both;
+        }
+
+        .welcome-avatar {
+            width: 100px;
+            height: 100px;
+            border-radius: 28px;
+            border: 3px dashed var(--stitch-color);
+            box-shadow: 0 10px 30px var(--lavender-glow);
+            object-fit: cover;
+            animation: float 3s ease-in-out infinite;
+        }
+
+        @keyframes float {
+            0%, 100% { transform: translateY(0); }
+            50% { transform: translateY(-8px); }
+        }
+
+        .welcome-badge {
+            background: var(--coral);
+            color: white;
+            font-family: var(--font-tech);
+            font-size: 0.75rem;
+            font-weight: 700;
+            text-transform: uppercase;
+            padding: 6px 16px;
+            border-radius: 12px;
+            margin-bottom: -4px;
+            letter-spacing: 0.05em;
+        }
+
+        .welcome-text {
+            font-family: var(--font-body);
+            font-size: 0.95rem;
+            color: var(--text-secondary);
+            line-height: 1.6;
+            max-width: 320px;
+        }
+
+        .welcome-text strong {
+            color: var(--lavender-deep);
+            font-weight: 600;
+        }
+
+        .suggestion-chips {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 10px;
+            justify-content: center;
+            margin-top: 8px;
+        }
+
+        .chip {
+            font-family: var(--font-body);
+            font-size: 0.85rem;
+            padding: 10px 18px;
+            border-radius: 24px;
+            border: 2px dashed var(--stitch-color);
+            background: var(--lavender-dim);
+            color: var(--text-secondary);
+            cursor: pointer;
+            transition: all 0.25s var(--ease-out);
+            font-weight: 500;
+        }
+
+        .chip:hover {
+            border-color: var(--lavender);
+            color: var(--lavender-deep);
+            background: var(--lavender-dim);
+            transform: translateY(-2px);
+            box-shadow: 0 4px 12px var(--lavender-glow);
+        }
+
+        .chip:active {
+            transform: translateY(0) scale(0.97);
+        }
+
+        /* ============================
+           CONTROLS
+           ============================ */
+        .controls-container {
+            padding: 16px 20px 24px;
+            background: var(--bg-panel);
+            flex-shrink: 0;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            gap: 14px;
+            border-top: 2px dashed var(--stitch-color);
+        }
+
+        /* Visualizer */
+        #visualizer {
+            width: 100%;
+            height: 32px;
+            display: block;
+            border-radius: 8px;
+            opacity: 0;
+            transition: opacity 0.3s var(--ease-out);
+        }
+
+        #visualizer.active { opacity: 1; }
+
+        /* Status */
+        #status {
+            font-family: var(--font-tech);
+            font-size: 0.75rem;
+            font-weight: 500;
+            color: var(--text-muted);
+            text-align: center;
+            height: 18px;
+            transition: all 0.3s var(--ease-out);
+        }
+
+        #status.accent { color: var(--coral); }
+
+        /* Input bar */
+        .text-input-bar {
+            display: flex;
+            gap: 10px;
+            width: 100%;
+            align-items: center;
+        }
+
+        /* Mic button */
+        .btn-mic {
+            position: relative;
+            width: 56px;
+            height: 56px;
+            min-width: 56px;
+            border-radius: 50%;
+            border: none;
+            background: var(--lavender);
+            box-shadow: 0 4px 12px var(--lavender-dim);
+            cursor: pointer;
+            transition: all 0.25s var(--ease-out);
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            outline: none;
+            flex-shrink: 0;
+        }
+
+        .btn-mic:hover { 
+            transform: scale(1.05); 
+            background: var(--lavender-deep);
+        }
+        
+        .btn-mic:active { transform: scale(0.95); }
+
+        .btn-mic.recording {
+            background: var(--coral);
+            box-shadow: 0 0 0 0 rgba(217, 73, 90, 0.4);
+            animation: micPulse 1.5s infinite;
+        }
+
+        .btn-mic.disabled {
+            background: var(--text-muted);
+            cursor: not-allowed;
+            animation: none;
+            box-shadow: none;
+        }
+
+        .btn-mic.disabled:hover { transform: none; }
+
+        .btn-mic .mic-icon { transition: opacity 0.2s; }
+        .btn-mic .stop-icon { display: none; }
+        .btn-mic.toggle-active .mic-icon { display: none; }
+        .btn-mic.toggle-active .stop-icon { display: block; }
+
+        @keyframes micPulse {
+            0% { box-shadow: 0 0 0 0 rgba(217, 73, 90, 0.5); }
+            70% { box-shadow: 0 0 0 16px rgba(217, 73, 90, 0); }
+            100% { box-shadow: 0 0 0 0 rgba(217, 73, 90, 0); }
+        }
+
+        /* Thinking animation */
+        .thinking-dots {
+            display: none;
+            align-self: flex-start;
+            padding: 16px 20px;
+            background: var(--lavender-dim);
+            border-radius: 20px;
+            border-bottom-left-radius: 6px;
+            border: 2px dashed var(--stitch-color);
+            animation: fadeInUp 0.3s var(--ease-out) both;
+        }
+
+        .thinking-dots.active { display: flex; }
+
+        .thinking-dots span {
+            width: 8px;
+            height: 8px;
+            border-radius: 50%;
+            background: var(--lavender-deep);
+            margin: 0 4px;
+            animation: thinkBounce 1.4s ease-in-out infinite;
+        }
+
+        .thinking-dots span:nth-child(2) { animation-delay: 0.15s; }
+        .thinking-dots span:nth-child(3) { animation-delay: 0.3s; }
+
+        @keyframes thinkBounce {
+            0%, 80%, 100% { transform: scale(0.6); opacity: 0.4; }
+            40% { transform: scale(1); opacity: 1; }
+        }
+
+        /* Text input */
+        .text-input-bar input {
+            flex: 1;
+            padding: 16px 20px;
+            border-radius: 30px;
+            border: 1px solid var(--border);
+            background: var(--bg-input);
+            color: var(--text-primary);
+            font-family: var(--font-body);
+            font-size: 0.95rem;
+            outline: none;
+            transition: all 0.2s var(--ease-out);
+        }
+
+        .text-input-bar input::placeholder { color: var(--text-muted); }
+        .text-input-bar input:focus {
+            border-color: var(--lavender-deep);
+            box-shadow: 0 0 0 3px var(--lavender-dim);
+        }
+
+        /* Send button */
+        .text-input-bar button.btn-send {
+            padding: 14px 24px;
+            border-radius: 30px;
+            border: none;
+            background: var(--coral);
+            color: white;
+            font-family: var(--font-body);
+            font-weight: 600;
+            font-size: 0.9rem;
+            cursor: pointer;
+            transition: all 0.2s var(--ease-out);
+        }
+
+        .text-input-bar button.btn-send:hover { 
+            background: var(--coral-soft); 
+            transform: translateY(-1px);
+        }
+        
+        .text-input-bar button.btn-send:disabled { 
+            background: var(--border-hard); 
+            color: var(--text-muted); 
+            cursor: not-allowed;
+            transform: none;
+        }
+
+        /* Audio playback controls */
+        .audio-controls {
+            display: none;
+            align-items: center;
+            gap: 8px;
+            margin-top: -6px;
+        }
+
+        .audio-controls.active { display: flex; }
+
+        .btn-stop-audio {
+            padding: 6px 14px;
+            border-radius: 12px;
+            border: 1px solid var(--coral-dim);
+            background: var(--coral-dim);
+            color: var(--coral);
+            font-family: var(--font-tech);
+            font-size: 0.75rem;
+            font-weight: 600;
+            cursor: pointer;
+            transition: all 0.2s;
+        }
+
+        .btn-stop-audio:hover { background: rgba(217, 73, 90, 0.2); }
+
+        /* Mode toggle (Continuous listening switch) */
+        .mode-toggle {
+            display: flex;
+            align-items: center;
+            gap: 8px;
+            font-size: 0.8rem;
+            font-family: var(--font-tech);
+            color: var(--text-muted);
+            cursor: pointer;
+            user-select: none;
+            margin-top: 4px;
+            padding: 6px 12px;
+            border-radius: 16px;
+            background: var(--bg-chat);
+            border: 1px solid var(--border);
+            transition: all 0.2s;
+        }
+
+        .mode-toggle:hover {
+            color: var(--lavender-deep);
+            border-color: var(--lavender);
+        }
+
+        .mode-toggle.active {
+            color: var(--coral);
+            border-color: var(--coral-dim);
+            background: var(--coral-dim);
+        }
+
+        .toggle-switch {
+            width: 32px;
+            height: 18px;
+            background: var(--text-muted);
+            border-radius: 10px;
+            position: relative;
+            transition: background 0.3s;
+        }
+
+        .toggle-switch::after {
+            content: '';
+            position: absolute;
+            top: 2px;
+            left: 2px;
+            width: 14px;
+            height: 14px;
+            background: white;
+            border-radius: 50%;
+            transition: transform 0.3s;
+        }
+
+        .mode-toggle.active .toggle-switch {
+            background: var(--coral);
+        }
+
+        .mode-toggle.active .toggle-switch::after {
+            transform: translateX(14px);
+        }
+
+        /* ============================
+           RESPONSIVE
+           ============================ */
+        @media (max-width: 500px) {
+            .container { width: 100%; height: 100vh; border-radius: 0; border: none; box-shadow: none; }
+            h1 { font-size: 2rem; }
+        }
+
+        /* Dark mode shadow adjustments */
+        @media (prefers-color-scheme: dark) {
+            .container {
+                box-shadow: 0 30px 70px rgba(0, 0, 0, 0.4);
+            }
+            .welcome-avatar {
+                box-shadow: 0 10px 30px rgba(0, 0, 0, 0.3);
+            }
+        }
+    </style>
+</head>
+<body>
+
+    <div class="container">
+        <!-- Header -->
+        <div class="header">
+            <img src="/static/logo.png" alt="Avatar de Aika" class="header-avatar">
+            <h1>Aika</h1>
+        </div>
+        
+        <!-- Zipper Divider -->
+        <div class="zipper-divider">
+            <div class="zipper-pull"></div>
+        </div>
+
+        <!-- Chat Window -->
+        <div id="chat-window" role="log" aria-label="Historial de conversación">
+            <!-- Messages injected here -->
+        </div>
+
+        <!-- Thinking indicator -->
+        <div class="thinking-dots" id="thinkingDots" aria-live="polite" aria-label="Icata está pensando">
+            <span></span><span></span><span></span>
+        </div>
+
+        <!-- Controls -->
+        <div class="controls-container">
+            <canvas id="visualizer" aria-hidden="true"></canvas>
+            <div id="status">Ya po, manda algo</div>
+
+            <div class="audio-controls" id="audioControls">
+                <button class="btn-stop-audio" id="stopAudioBtn" aria-label="Detener audio">⏹ Callar</button>
+            </div>
+
+            <div class="text-input-bar">
+                <button id="recordBtn" class="btn-mic" aria-label="Mantener para grabar audio" title="Mantener para grabar">
+                    <svg class="mic-icon" viewBox="0 0 24 24" width="22" height="22" fill="white">
+                        <path d="M12 14c1.66 0 3-1.34 3-3V5c0-1.66-1.34-3-3-3S9 3.34 9 5v6c0 1.66 1.34 3 3 3z"/>
+                        <path d="M17 11c0 2.76-2.24 5-5 5s-5-2.24-5-5H5c0 3.53 2.61 6.43 6 6.92V21h2v-3.08c3.39-.49 6-3.39 6-6.92h-2z"/>
+                    </svg>
+                    <svg class="stop-icon" viewBox="0 0 24 24" width="20" height="20" fill="white">
+                        <rect x="6" y="6" width="12" height="12" rx="2"/>
+                    </svg>
+                </button>
+                <label for="textInput" class="visually-hidden" style="position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0,0,0,0);">Mensaje para Icata</label>
+                <input type="text" id="textInput" placeholder="Tírame algo, weón..." autocomplete="off">
+                <button id="sendTextBtn" class="btn-send">Enviar</button>
+            </div>
+
+            <div class="mode-toggle" id="modeToggle" role="switch" aria-checked="false" tabindex="0" aria-label="Activar escucha continua">
+                <div class="toggle-switch"></div>
+                <span id="modeLabel">Escucha continua (VAD)</span>
+            </div>
+        </div>
+    </div>
+
+    <script>
+        // ============================
+        // DOM Elements
+        // ============================
+        const chatWindow = document.getElementById('chat-window');
+        const thinkingDots = document.getElementById('thinkingDots');
+        const status = document.getElementById('status');
+        const recordBtn = document.getElementById('recordBtn');
+        const canvas = document.getElementById('visualizer');
+        const canvasCtx = canvas.getContext('2d');
+        const textInput = document.getElementById('textInput');
+        const sendTextBtn = document.getElementById('sendTextBtn');
+        const stopAudioBtn = document.getElementById('stopAudioBtn');
+        const audioControlsEl = document.getElementById('audioControls');
+        const modeToggle = document.getElementById('modeToggle');
+        const modeLabel = document.getElementById('modeLabel');
+
+        // API Key from server-injected meta tag
+        const apiKeyMeta = document.querySelector('meta[name="api-key"]');
+        const API_KEY = apiKeyMeta ? apiKeyMeta.content : '';
+
+        // ============================
+        // State
+        // ============================
+        let mediaRecorder = null;
+        let audioChunks = [];
+        let audioContext = null;
+        let analyser = null;
+        let isProcessing = false;
+        let isRecording = false; // For manual push-to-talk
+        let currentAudio = null;
+        
+        // VAD State
+        let isVadActive = false;
+        let myvad = null;
+        let vadStream = null;
+
+        // ============================
+        // Helpers
+        // ============================
+        function setStatus(text, isAccent = false) {
+            status.textContent = text;
+            status.classList.toggle('accent', isAccent);
+        }
+
+        function getHeaders(extra = {}) {
+            const h = { ...extra };
+            if (API_KEY) h['X-API-Key'] = API_KEY;
+            return h;
+        }
+
+        function scrollToBottom() {
+            chatWindow.scrollTop = chatWindow.scrollHeight;
+        }
+
+        // ============================
+        // Canvas sizing fix
+        // ============================
+        function resizeCanvas() {
+            const rect = canvas.getBoundingClientRect();
+            canvas.width = rect.width * (window.devicePixelRatio || 1);
+            canvas.height = rect.height * (window.devicePixelRatio || 1);
+            canvasCtx.scale(window.devicePixelRatio || 1, window.devicePixelRatio || 1);
+        }
+        resizeCanvas();
+        new ResizeObserver(resizeCanvas).observe(canvas);
+
+        // ============================
+        // Chat Messages
+        // ============================
+        function addMessageToChat(role, text) {
+            // Remove welcome state if present
+            const welcome = chatWindow.querySelector('.welcome-state');
+            if (welcome) welcome.remove();
+
+            const div = document.createElement('div');
+            div.classList.add('msg-bubble');
+
+            if (role === 'user') {
+                div.classList.add('msg-user');
+                div.textContent = text;
+            } else if (role === 'error') {
+                div.classList.add('msg-error');
+                div.setAttribute('role', 'alert');
+                div.textContent = text;
+            } else {
+                div.classList.add('msg-assistant');
+                const tag = document.createElement('span');
+                tag.classList.add('icata-tag');
+                tag.textContent = 'AIKA';
+                const content = document.createElement('span');
+                content.classList.add('msg-content');
+                content.textContent = text;
+                div.appendChild(tag);
+                div.appendChild(content);
+            }
+
+            chatWindow.appendChild(div);
+            scrollToBottom();
+        }
+
+        function showWelcome() {
+            const welcomeDiv = document.createElement('div');
+            welcomeDiv.classList.add('welcome-state');
+            welcomeDiv.innerHTML = `
+                <img src="/static/logo.png" alt="Aika" class="welcome-avatar">
+                <div class="welcome-badge">OYE WEÓN</div>
+                <div class="welcome-text">
+                    <strong>Soy Aika.</strong><br>
+                    Peluche tierno por fuera, de la csm por dentro. Tírame lo que querai, pero no lloris después.
+                </div>
+                <div class="suggestion-chips">
+                    <button class="chip" data-text="¿Qué tiempo hace en Santiago?">🌤️ ¿Ta lloviendo afuera?</button>
+                    <button class="chip" data-text="Abre Steam">🎮 Abre el Steam po</button>
+                    <button class="chip" data-text="Cuéntame un chiste">🤣 Tírate un chiste</button>
+                    <button class="chip" data-text="¿Cómo estai?">👋 ¿Qué onda, cómo estai?</button>
+                </div>
+            `;
+            chatWindow.appendChild(welcomeDiv);
+
+            // Chip click handlers
+            welcomeDiv.querySelectorAll('.chip').forEach(chip => {
+                chip.addEventListener('click', () => {
+                    textInput.value = chip.dataset.text;
+                    sendText();
+                });
+            });
+        }
+
+        function showThinking(show) {
+            thinkingDots.classList.toggle('active', show);
+            if (show) scrollToBottom();
+        }
+
+        // ============================
+        // Load History
+        // ============================
+        async function loadHistory() {
+            try {
+                const res = await fetch('/history', { headers: getHeaders() });
+                const data = await res.json();
+                const messages = data.messages || data; // Backwards compat
+
+                if (messages.length === 0) {
+                    showWelcome();
+                } else {
+                    messages.forEach(msg => addMessageToChat(msg.role, msg.content));
+                }
+            } catch (err) {
+                console.error('Error cargando historial', err);
+            }
+        }
+
+        window.onload = loadHistory;
+
+        // ============================
+        // Audio Recording (Manual)
+        // ============================
+
+        // Push-to-talk events
+        recordBtn.addEventListener('mousedown', (e) => {
+            if (isVadActive) return;
+            e.preventDefault();
+            startRecording();
+        });
+        recordBtn.addEventListener('touchstart', (e) => {
+            if (isVadActive) return;
+            e.preventDefault();
+            startRecording();
+        });
+
+        // Stop on mouseup/touchend ANYWHERE (fixes the drag-off-button bug)
+        document.addEventListener('mouseup', () => {
+            if (isVadActive || !isRecording) return;
+            stopRecording();
+        });
+        document.addEventListener('touchend', () => {
+            if (isVadActive || !isRecording) return;
+            stopRecording();
+        });
+        document.addEventListener('mouseleave', () => {
+            if (isVadActive || !isRecording) return;
+            stopRecording();
+        });
+
+        // Spacebar shortcut (only when text input is NOT focused)
+        document.addEventListener('keydown', (e) => {
+            if (e.code === 'Space' && document.activeElement !== textInput) {
+                e.preventDefault();
+                if (isVadActive) {
+                    toggleVAD(); // Toggle VAD off if pressed
+                } else {
+                    if (isRecording) stopRecording();
+                    else startRecording();
+                }
+            }
+        });
+
+        async function startRecording() {
+            if (isProcessing || isRecording) return;
+
+            try {
+                const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+                mediaRecorder = new MediaRecorder(stream);
+                audioChunks = [];
+
+                setupVisualizer(stream);
+
+                mediaRecorder.ondataavailable = e => audioChunks.push(e.data);
+                mediaRecorder.onstop = sendAudio;
+
+                mediaRecorder.start();
+                isRecording = true;
+                recordBtn.classList.add('recording');
+                canvas.classList.add('active');
+                setStatus('Te escucho, dale...', true);
+
+                // Stop any playing audio
+                stopCurrentAudio();
+            } catch (err) {
+                setStatus('No me dejaste usar el micro, po');
+                addMessageToChat('error', 'No se pudo acceder al micrófono. Revisa los permisos del navegador.');
+            }
+        }
+
+        function stopRecording() {
+            if (!mediaRecorder || mediaRecorder.state === 'inactive') return;
+
+            mediaRecorder.stop();
+            isRecording = false;
+            recordBtn.classList.remove('recording');
+            canvas.classList.remove('active');
+            setStatus('Espérate, estoy cachando...', true);
+            mediaRecorder.stream.getTracks().forEach(track => track.stop());
+
+            // Disable mic during processing
+            isProcessing = true;
+            recordBtn.classList.add('disabled');
+            showThinking(true);
+        }
+
+        async function sendAudio() {
+            const audioBlob = new Blob(audioChunks, { type: 'audio/wav' });
+            const formData = new FormData();
+            formData.append('audio', audioBlob);
+
+            try {
+                const headers = {};
+                if (API_KEY) headers['X-API-Key'] = API_KEY;
+
+                const response = await fetch('/audio', {
+                    method: 'POST',
+                    body: formData,
+                    headers
+                });
+                const data = await response.json();
+
+                showThinking(false);
+
+                if (data.result === 'ok') {
+                    // Show user's transcribed text as a bubble
+                    if (data.user_text) {
+                        addMessageToChat('user', data.user_text);
+                    }
+                    addMessageToChat('assistant', data.text);
+                    playBotAudio(data.file);
+                } else {
+                    setStatus('Ya po, manda algo');
+                    addMessageToChat('error', data.error || 'Algo salió mal');
+                }
+            } catch (err) {
+                showThinking(false);
+                setStatus('Se cayó el servidor, weón');
+                addMessageToChat('error', 'No se pudo conectar con el servidor');
+            } finally {
+                isProcessing = false;
+                recordBtn.classList.remove('disabled');
+            }
+        }
+
+        // ============================
+        // Send Text
+        // ============================
+        sendTextBtn.addEventListener('click', sendText);
+        textInput.addEventListener('keydown', (e) => {
+            if (e.key === 'Enter') sendText();
+        });
+
+        async function sendText() {
+            const text = textInput.value.trim();
+            if (!text || isProcessing) return;
+
+            addMessageToChat('user', text);
+            textInput.value = '';
+            sendTextBtn.disabled = true;
+            textInput.disabled = true;
+            isProcessing = true;
+            recordBtn.classList.add('disabled');
+            setStatus('Estoy pensando, weón...', true);
+            showThinking(true);
+
+            // Stop any playing audio
+            stopCurrentAudio();
+
+            try {
+                const response = await fetch('/text', {
+                    method: 'POST',
+                    headers: getHeaders({ 'Content-Type': 'application/json' }),
+                    body: JSON.stringify({ text }),
+                });
+                const data = await response.json();
+
+                showThinking(false);
+
+                if (data.result === 'ok') {
+                    addMessageToChat('assistant', data.text);
+                    playBotAudio(data.file);
+                } else {
+                    setStatus('Ya po, manda algo');
+                    addMessageToChat('error', data.error || 'Algo salió mal');
+                }
+            } catch (err) {
+                showThinking(false);
+                setStatus('Se cayó el servidor, weón');
+                addMessageToChat('error', 'No se pudo conectar con el servidor');
+            } finally {
+                sendTextBtn.disabled = false;
+                textInput.disabled = false;
+                isProcessing = false;
+                recordBtn.classList.remove('disabled');
+                textInput.focus();
+            }
+        }
+
+        // ============================
+        // Audio Playback
+        // ============================
+        function playBotAudio(fileUrl) {
+            stopCurrentAudio();
+            currentAudio = new Audio(fileUrl + '?v=' + Date.now());
+            currentAudio.play();
+            setStatus('Escúchame bien...', true);
+            audioControlsEl.classList.add('active');
+
+            currentAudio.onended = () => {
+                setStatus('Ya po, manda algo');
+                audioControlsEl.classList.remove('active');
+                currentAudio = null;
+            };
+
+            currentAudio.onerror = () => {
+                setStatus('Ya po, manda algo');
+                audioControlsEl.classList.remove('active');
+                currentAudio = null;
+            };
+        }
+
+        function stopCurrentAudio() {
+            if (currentAudio) {
+                currentAudio.pause();
+                currentAudio.currentTime = 0;
+                currentAudio = null;
+                audioControlsEl.classList.remove('active');
+                setStatus('Ya po, manda algo');
+            }
+        }
+
+        stopAudioBtn.addEventListener('click', stopCurrentAudio);
+
+        // ============================
+        // Continuous Listening (VAD)
+        // ============================
+        modeToggle.addEventListener('click', toggleVAD);
+
+        async function toggleVAD() {
+            if (isVadActive) {
+                // Turn off
+                isVadActive = false;
+                modeToggle.classList.remove('active');
+                modeToggle.setAttribute('aria-checked', 'false');
+                setStatus('Escucha continua apagada');
+                recordBtn.classList.remove('disabled', 'recording');
+                if (myvad) myvad.pause();
+                if (vadStream) vadStream.getTracks().forEach(t => t.stop());
+                canvas.classList.remove('active');
+                canvasCtx.clearRect(0, 0, canvas.width, canvas.height);
+                isRecording = false;
+            } else {
+                // Turn on
+                isVadActive = true;
+                modeToggle.classList.add('active');
+                modeToggle.setAttribute('aria-checked', 'true');
+                setStatus('Cargando motor de voz...');
+                recordBtn.classList.add('disabled'); // Disable manual button while VAD is on
+                
+                try {
+                    vadStream = await navigator.mediaDevices.getUserMedia({ audio: {
+                        echoCancellation: true,
+                        noiseSuppression: true,
+                        autoGainControl: true
+                    } });
+                    setupVisualizer(vadStream);
+                    canvas.classList.add('active');
+                    isRecording = true; // Hack to make visualizer draw while stream is open
+
+                    myvad = await vad.MicVAD.new({
+                        stream: vadStream,
+                        onSpeechStart: () => {
+                            if (isProcessing) return; // Ignore if already processing something
+                            // Barge-in: user started speaking while bot was talking
+                            stopCurrentAudio();
+                            setStatus('Te escucho...', true);
+                            recordBtn.classList.add('recording');
+                        },
+                        onSpeechEnd: (audioFloat32Array) => {
+                            if (isProcessing || !isVadActive) return;
+                            recordBtn.classList.remove('recording');
+                            setStatus('Espérate, procesando...', true);
+                            sendVadAudio(audioFloat32Array);
+                        }
+                    });
+                    
+                    myvad.start();
+                    setStatus('Escucha continua activa. ¡Habla nomás!');
+                } catch (err) {
+                    console.error("VAD Init Error:", err);
+                    setStatus('Falló la escucha continua');
+                    isVadActive = false;
+                    modeToggle.classList.remove('active');
+                    recordBtn.classList.remove('disabled');
+                }
+            }
+        }
+
+        // Convert Float32Array (VAD format) to WAV and send
+        function floatTo16BitPCM(output, offset, input) {
+            for (let i = 0; i < input.length; i++, offset += 2) {
+                let s = Math.max(-1, Math.min(1, input[i]));
+                output.setInt16(offset, s < 0 ? s * 0x8000 : s * 0x7FFF, true);
+            }
+        }
+
+        function writeString(view, offset, string) {
+            for (let i = 0; i < string.length; i++) {
+                view.setUint8(offset + i, string.charCodeAt(i));
+            }
+        }
+
+        function encodeWAV(samples, sampleRate) {
+            const buffer = new ArrayBuffer(44 + samples.length * 2);
+            const view = new DataView(buffer);
+            writeString(view, 0, 'RIFF');
+            view.setUint32(4, 36 + samples.length * 2, true);
+            writeString(view, 8, 'WAVE');
+            writeString(view, 12, 'fmt ');
+            view.setUint32(16, 16, true);
+            view.setUint16(20, 1, true);
+            view.setUint16(22, 1, true); // Mono
+            view.setUint32(24, sampleRate, true);
+            view.setUint32(28, sampleRate * 2, true);
+            view.setUint16(32, 2, true);
+            view.setUint16(34, 16, true);
+            writeString(view, 36, 'data');
+            view.setUint32(40, samples.length * 2, true);
+            floatTo16BitPCM(view, 44, samples);
+            return new Blob([view], { type: 'audio/wav' });
+        }
+
+        async function sendVadAudio(audioFloat32Array) {
+            // Check length to avoid sending noise blips (<0.5s is usually noise/breathing)
+            if (audioFloat32Array.length < 16000 * 0.5) {
+                setStatus('Escucha continua activa');
+                return;
+            }
+
+            const wavBlob = encodeWAV(audioFloat32Array, 16000); // vad-web gives 16kHz
+            const formData = new FormData();
+            formData.append('audio', wavBlob);
+
+            isProcessing = true;
+            showThinking(true);
+
+            try {
+                const headers = {};
+                if (API_KEY) headers['X-API-Key'] = API_KEY;
+
+                const response = await fetch('/audio', {
+                    method: 'POST',
+                    body: formData,
+                    headers
+                });
+                const data = await response.json();
+
+                showThinking(false);
+
+                if (data.result === 'ok') {
+                    if (data.user_text) addMessageToChat('user', data.user_text);
+                    addMessageToChat('assistant', data.text);
+                    playBotAudio(data.file);
+                } else {
+                    addMessageToChat('error', data.error || 'Algo salió mal');
+                    setStatus('Escucha continua activa');
+                }
+            } catch (err) {
+                showThinking(false);
+                addMessageToChat('error', 'Error conectando al servidor');
+                setStatus('Escucha continua activa');
+            } finally {
+                isProcessing = false;
+            }
+        }
+
+        // ============================
+        // Visualizer
+        // ============================
+        function setupVisualizer(stream) {
+            audioContext = new (window.AudioContext || window.webkitAudioContext)();
+            const source = audioContext.createMediaStreamSource(stream);
+            analyser = audioContext.createAnalyser();
+            analyser.fftSize = 256;
+            source.connect(analyser);
+
+            const bufferLength = analyser.frequencyBinCount;
+            const dataArray = new Uint8Array(bufferLength);
+            const displayWidth = canvas.getBoundingClientRect().width;
+            const displayHeight = canvas.getBoundingClientRect().height;
+
+            // Read palette colors from CSS custom properties
+            const rootStyles = getComputedStyle(document.documentElement);
+            const lavenderHex = rootStyles.getPropertyValue('--lavender').trim() || '#b6a0d9';
+            const coralHex = rootStyles.getPropertyValue('--coral').trim() || '#d9495a';
+
+            // Parse hex to RGB
+            function hexToRgb(hex) {
+                hex = hex.replace('#', '');
+                return {
+                    r: parseInt(hex.substring(0, 2), 16),
+                    g: parseInt(hex.substring(2, 4), 16),
+                    b: parseInt(hex.substring(4, 6), 16)
+                };
+            }
+            const lavRgb = hexToRgb(lavenderHex);
+            const corRgb = hexToRgb(coralHex);
+
+            function draw() {
+                if (!isRecording) {
+                    canvasCtx.clearRect(0, 0, displayWidth, displayHeight);
+                    return;
+                }
+                requestAnimationFrame(draw);
+                analyser.getByteFrequencyData(dataArray);
+
+                canvasCtx.clearRect(0, 0, displayWidth, displayHeight);
+
+                const barWidth = (displayWidth / bufferLength) * 2.5;
+                let x = 0;
+
+                for (let i = 0; i < bufferLength; i++) {
+                    const barHeight = (dataArray[i] / 255) * displayHeight;
+                    const t = dataArray[i] / 255; // 0..1 intensity
+                    // Gradient from lavender (low) to coral (high)
+                    const r = Math.round(lavRgb.r + (corRgb.r - lavRgb.r) * t);
+                    const g = Math.round(lavRgb.g + (corRgb.g - lavRgb.g) * t);
+                    const b = Math.round(lavRgb.b + (corRgb.b - lavRgb.b) * t);
+                    canvasCtx.fillStyle = `rgba(${r}, ${g}, ${b}, ${0.4 + t * 0.6})`;
+                    canvasCtx.fillRect(x, displayHeight - barHeight, barWidth, barHeight);
+                    x += barWidth + 1;
+                }
+            }
+            draw();
+        }
+    </script>
+</body>
+</html>

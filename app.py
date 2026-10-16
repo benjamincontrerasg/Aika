@@ -1,0 +1,295 @@
+import glob
+import hmac
+import logging
+import logging.handlers
+import os
+import subprocess
+import time
+import uuid
+from functools import wraps
+
+from flask import Flask, jsonify, render_template, request, session
+from flask_limiter import Limiter
+from flask_limiter.util import get_remote_address
+
+import config
+from llm import LLM
+from pc_command import PcCommand
+from transcriber import Transcriber
+from tts import TTS
+from weather import Weather
+import database
+
+# Add file handler for debugging — RotatingFileHandler to prevent unbounded growth.
+file_handler = logging.handlers.RotatingFileHandler(
+    "app_debug.log", maxBytes=10 * 1024 * 1024, backupCount=5, encoding="utf-8"
+)
+file_handler.setLevel(logging.DEBUG)
+file_formatter = logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s")
+file_handler.setFormatter(file_formatter)
+
+logging.basicConfig(
+    level=logging.DEBUG if config.FLASK_DEBUG else logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+    handlers=[logging.StreamHandler(), file_handler]
+)
+logger = logging.getLogger("icata-bot")
+
+config.validate()
+
+app = Flask(__name__)
+# NOTE: If FLASK_SECRET_KEY is not set in .env, a random key is generated on
+# every restart, which invalidates all existing browser sessions. This is fine
+# for local desktop use but should be set to a fixed value in production.
+app.secret_key = os.getenv("FLASK_SECRET_KEY", os.urandom(24).hex())
+
+# Para evitar ventanas cmd al usar subprocess en Windows
+import sys
+CREATE_NO_WINDOW = 0x08000000 if sys.platform == "win32" else 0
+
+
+# --- Rate Limiting ---
+limiter = Limiter(
+    get_remote_address,
+    app=app,
+    default_limits=[],  # Sin límite global, solo en endpoints específicos
+    storage_uri="memory://",
+)
+
+os.makedirs(config.TEMP_DIR, exist_ok=True)
+os.makedirs(config.STATIC_DIR, exist_ok=True)
+
+transcriber = Transcriber()
+tts = TTS()
+weather = Weather()
+pc = PcCommand()
+
+# --- Timestamp de la última limpieza de audio ---
+_last_audio_cleanup = 0.0
+
+
+# --- Auth middleware ---
+def require_api_key(f):
+    """Decorator: si config.API_KEY está configurado, exige el header X-API-Key.
+    Usa hmac.compare_digest para una comparación en tiempo constante y evitar
+    timing attacks si el servicio se expone más allá de localhost."""
+    @wraps(f)
+    def decorated(*args, **kwargs):
+        if config.API_KEY:
+            provided = request.headers.get("X-API-Key", "")
+            if not hmac.compare_digest(provided, config.API_KEY):
+                return jsonify({"error": "API key inválida o no proporcionada"}), 401
+        return f(*args, **kwargs)
+    return decorated
+
+
+def get_sid():
+    sid = session.get("sid")
+    if not sid:
+        sid = uuid.uuid4().hex
+        session["sid"] = sid
+    return sid
+
+
+def _cleanup_old_audio():
+    """Borra WAVs en static/ con más de AUDIO_CLEANUP_MAX_AGE segundos.
+    Se throttlea a máximo una ejecución cada 5 minutos."""
+    global _last_audio_cleanup
+    now = time.time()
+    if now - _last_audio_cleanup < 300:  # 5 minutos
+        return
+    _last_audio_cleanup = now
+
+    cutoff = now - config.AUDIO_CLEANUP_MAX_AGE
+    count = 0
+    for wav in glob.glob(os.path.join(config.STATIC_DIR, "*_response.wav")):
+        try:
+            if os.path.getmtime(wav) < cutoff:
+                os.remove(wav)
+                count += 1
+        except OSError:
+            pass
+    if count:
+        logger.info("Limpieza de audio: %d archivos eliminados de static/", count)
+
+
+@app.before_request
+def before_request_cleanup():
+    _cleanup_old_audio()
+
+
+@app.route("/")
+def index():
+    return render_template("recorder.html", api_key=config.API_KEY)
+
+
+@app.route("/history", methods=["GET"])
+def history_route():
+    sid = get_sid()
+    offset = request.args.get("offset", 0, type=int)
+    limit = request.args.get("limit", 50, type=int)
+    history = database.get_full_history_for_ui(sid, offset=offset, limit=limit)
+    total = database.get_message_count(sid)
+    return jsonify({"messages": history, "total": total, "offset": offset, "limit": limit})
+
+
+# --- Tool executors registry ---
+# Maps tool names to callables that receive args and return a result dict.
+# Adding a new tool only requires a new entry here + in llm.get_tools().
+TOOL_EXECUTORS = {
+    "get_weather": lambda args: weather.get(args.get("ubicacion")),
+    "open_desktop_app": lambda args: _execute_open_app(args),
+}
+
+
+def _execute_open_app(args):
+    app_name = args.get("app_name")
+    opened = pc.open_app(app_name)
+    return {
+        "success": opened,
+        "app_name": app_name,
+        "message": f"Se abrió {app_name}" if opened else f"No se pudo abrir {app_name}",
+    }
+
+
+def _process_llm_and_tts(text_input, sid):
+    """Lógica compartida entre /audio y /text: LLM → TTS → archivo de audio."""
+    history = database.get_history(sid)
+    req_id = uuid.uuid4().hex
+    input_wav = os.path.join(config.TEMP_DIR, f"{req_id}_input.wav")
+    output_wav = os.path.join(config.TEMP_DIR, f"{req_id}_rvc_output.wav")
+    tts_mp3 = os.path.join(config.TEMP_DIR, f"{req_id}_tts.mp3")
+    static_response = os.path.join(config.STATIC_DIR, f"{req_id}_response.wav")
+
+    # 1. LLM — generic tool loop: keeps calling the API while there are tool_use blocks.
+    llm_instance = LLM(history)
+    try:
+        response_text = llm_instance.run_tool_loop(text_input, TOOL_EXECUTORS)
+
+    except Exception:
+        logger.exception("Error al procesar el LLM")
+        response_text = "Se me trabó el cerebro, repite lo que dijiste."
+
+    database.save_message(sid, "user", text_input)
+    database.save_message(sid, "assistant", response_text)
+
+    # 2. Texto a voz (ElevenLabs)
+    try:
+        if not tts.process(response_text, tts_mp3):
+            return jsonify({"error": "Falló la generación de voz (ElevenLabs)"}), 500
+
+        time.sleep(0.2)
+        if not os.path.exists(tts_mp3) or os.path.getsize(tts_mp3) < 100:
+            return jsonify({"error": "Audio base no generado"}), 500
+
+        if not config.USE_RVC:
+            subprocess.run(
+                ["ffmpeg", "-y", "-i", tts_mp3, static_response],
+                check=True, capture_output=True, creationflags=CREATE_NO_WINDOW
+            )
+            return jsonify({"result": "ok", "text": response_text, "user_text": text_input, "file": f"/static/{req_id}_response.wav"})
+
+        # ffmpeg: convertir a WAV 16kHz mono para RVC
+        subprocess.run(
+            ["ffmpeg", "-y", "-i", tts_mp3, "-ar", "16000", "-ac", "1", input_wav],
+            check=True, capture_output=True, creationflags=CREATE_NO_WINDOW
+        )
+
+        # RVC
+        cmd = [
+            config.RVC_PYTHON, config.RVC_INFER_CLI,
+            "--f0up_key", config.RVC_F0_UP_KEY,
+            "--input_path", input_wav,
+            "--index_path", config.RVC_INDEX_PATH,
+            "--f0method", config.RVC_F0_METHOD,
+            "--opt_path", output_wav,
+            "--model_name", config.RVC_MODEL_FILENAME,
+            "--device", config.RVC_DEVICE,
+        ]
+        result = subprocess.run(cmd, cwd=config.RVC_PATH, capture_output=True, text=True, creationflags=CREATE_NO_WINDOW)
+
+        if result.returncode == 0 and os.path.exists(output_wav):
+            os.replace(output_wav, static_response)
+            return jsonify({"result": "ok", "text": response_text, "user_text": text_input, "file": f"/static/{req_id}_response.wav"})
+
+        logger.error("RVC falló: %s", result.stderr)
+        return jsonify({"error": "RVC no pudo procesar el audio"}), 500
+
+    except subprocess.CalledProcessError as e:
+        logger.exception("Error ejecutando ffmpeg")
+        return jsonify({"error": f"ffmpeg falló: {e}"}), 500
+    except Exception as e:
+        logger.exception("Error crítico en el pipeline de audio")
+        return jsonify({"error": str(e)}), 500
+    finally:
+        for f in (input_wav, output_wav, tts_mp3):
+            if os.path.exists(f):
+                try:
+                    os.remove(f)
+                except OSError:
+                    pass
+
+
+@app.route("/audio", methods=["POST"])
+@require_api_key
+@limiter.limit(config.RATE_LIMIT)
+def audio():
+    audio_file = request.files.get("audio")
+    if not audio_file:
+        return jsonify({"error": "No se recibió audio"}), 400
+
+    # Límite de tamaño básico para evitar abusos / cargas gigantes.
+    audio_file.seek(0, os.SEEK_END)
+    size = audio_file.tell()
+    audio_file.seek(0)
+    if size > config.MAX_AUDIO_SIZE_BYTES:
+        return jsonify({"error": "Audio demasiado grande"}), 413
+
+    sid = get_sid()
+
+    # Transcripción
+    text_input = transcriber.transcribe(audio_file)
+    if not text_input:
+        return jsonify({"error": "No se pudo transcribir el audio"}), 400
+
+    return _process_llm_and_tts(text_input, sid)
+
+
+@app.route("/text", methods=["POST"])
+@require_api_key
+@limiter.limit(config.RATE_LIMIT)
+def text():
+    data = request.get_json(silent=True) or {}
+    text_input = data.get("text", "").strip()
+    if not text_input:
+        return jsonify({"error": "No se recibió texto"}), 400
+
+    sid = get_sid()
+    return _process_llm_and_tts(text_input, sid)
+
+
+if __name__ == "__main__":
+    import threading
+    import webview
+    import time
+    
+    def start_flask():
+        app.run(host=config.FLASK_HOST, port=config.FLASK_PORT, debug=False, use_reloader=False)
+
+    # Start Flask server in a background thread
+    threading.Thread(target=start_flask, daemon=True).start()
+    
+    host = "127.0.0.1" if config.FLASK_HOST == "0.0.0.0" else config.FLASK_HOST
+    url = f"http://{host}:{config.FLASK_PORT}"
+    
+    # Resolve icon path (compatible with PyInstaller)
+    base_path = getattr(sys, '_MEIPASS', os.path.dirname(os.path.abspath(__file__)))
+    icon_path = os.path.join(base_path, "icon.ico")
+    
+    # Give the Flask server a moment to start
+    time.sleep(1)
+    
+    # Create and start the desktop window
+    webview.create_window("Aika", url, width=1024, height=768)
+    webview.start(icon=icon_path)
+
