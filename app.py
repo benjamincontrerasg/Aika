@@ -4,6 +4,7 @@ import logging
 import logging.handlers
 import os
 import subprocess
+import threading
 import time
 import uuid
 from functools import wraps
@@ -63,6 +64,59 @@ transcriber = Transcriber()
 tts = TTS()
 weather = Weather()
 pc = PcCommand()
+
+# --- Precalentamiento de RVC ---
+_warmup_started = False
+
+
+def warmup_rvc():
+    """Lanza en un hilo de fondo una conversión RVC de un audio corto generado con ffmpeg
+    para que los modelos queden en la caché del sistema. No bloquea ni rompe el arranque."""
+    global _warmup_started
+    if not config.USE_RVC or _warmup_started or "unittest" in sys.modules:
+        return
+    _warmup_started = True
+
+    def _warmup_task():
+        warmup_id = f"warmup_{uuid.uuid4().hex[:8]}"
+        warmup_wav = os.path.join(config.TEMP_DIR, f"{warmup_id}_in.wav")
+        warmup_out = os.path.join(config.TEMP_DIR, f"{warmup_id}_out.wav")
+        try:
+            logger.info("Precalentamiento RVC: generando audio corto con ffmpeg...")
+            subprocess.run(
+                ["ffmpeg", "-y", "-f", "lavfi", "-i", "anullsrc=r=16000:cl=mono", "-t", "0.5", warmup_wav],
+                check=True, capture_output=True, creationflags=CREATE_NO_WINDOW
+            )
+            logger.info("Precalentamiento RVC: ejecutando infer_cli.py...")
+            cmd = [
+                config.RVC_PYTHON, config.RVC_INFER_CLI,
+                "--f0up_key", config.RVC_F0_UP_KEY,
+                "--input_path", warmup_wav,
+                "--index_path", config.RVC_INDEX_PATH,
+                "--f0method", config.RVC_F0_METHOD,
+                "--opt_path", warmup_out,
+                "--model_name", config.RVC_MODEL_FILENAME,
+                "--device", config.RVC_DEVICE,
+            ]
+            res = subprocess.run(cmd, cwd=config.RVC_PATH, capture_output=True, text=True, creationflags=CREATE_NO_WINDOW)
+            if res.returncode == 0:
+                logger.info("Precalentamiento RVC completado con éxito.")
+            else:
+                logger.warning("Precalentamiento RVC no completó con éxito (código %s): %s", res.returncode, res.stderr)
+        except Exception as e:
+            logger.warning("Precalentamiento RVC falló o fue omitido: %s", e)
+        finally:
+            for f in (warmup_wav, warmup_out):
+                if os.path.exists(f):
+                    try:
+                        os.remove(f)
+                    except OSError:
+                        pass
+
+    threading.Thread(target=_warmup_task, daemon=True, name="rvc-warmup").start()
+
+
+warmup_rvc()
 
 # --- Timestamp de la última limpieza de audio ---
 _last_audio_cleanup = 0.0
