@@ -132,6 +132,28 @@
             padding: 24px 20px 16px;
             flex-shrink: 0;
             background: var(--bg-panel);
+            position: relative;
+        }
+
+        .btn-memory {
+            position: absolute;
+            right: 16px;
+            top: 20px;
+            padding: 6px 12px;
+            border-radius: 14px;
+            border: 1px dashed var(--stitch-color);
+            background: var(--lavender-dim);
+            color: var(--lavender-deep);
+            font-family: var(--font-tech);
+            font-size: 0.72rem;
+            font-weight: 600;
+            cursor: pointer;
+            transition: all 0.2s var(--ease-out);
+        }
+
+        .btn-memory:hover {
+            border-color: var(--lavender);
+            background: var(--bg-chat);
         }
 
         .header-avatar {
@@ -656,6 +678,138 @@
             transform: translateX(14px);
         }
 
+        .handsfree-bar {
+            display: flex;
+            flex-wrap: wrap;
+            justify-content: center;
+            gap: 8px;
+            width: 100%;
+        }
+
+        /* Memory Drawer / Modal */
+        .memory-modal {
+            display: none;
+            position: absolute;
+            inset: 0;
+            background: rgba(26, 20, 36, 0.55);
+            backdrop-filter: blur(4px);
+            z-index: 50;
+            align-items: center;
+            justify-content: center;
+            padding: 20px;
+        }
+
+        .memory-modal.open { display: flex; }
+
+        .memory-card {
+            width: 100%;
+            max-height: 82vh;
+            overflow-y: auto;
+            background: var(--bg-panel);
+            border: 2px dashed var(--stitch-color);
+            border-radius: 24px;
+            padding: 20px;
+            box-shadow: 0 20px 50px rgba(0, 0, 0, 0.25);
+            display: flex;
+            flex-direction: column;
+            gap: 14px;
+        }
+
+        .memory-card-header {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            font-family: var(--font-display);
+            font-weight: 700;
+            color: var(--lavender-deep);
+            font-size: 1.05rem;
+        }
+
+        .memory-close {
+            border: none;
+            background: var(--coral-dim);
+            color: var(--coral);
+            border-radius: 10px;
+            padding: 4px 10px;
+            cursor: pointer;
+            font-family: var(--font-tech);
+            font-size: 0.78rem;
+        }
+
+        .memory-section-title {
+            font-family: var(--font-tech);
+            font-size: 0.72rem;
+            text-transform: uppercase;
+            letter-spacing: 0.06em;
+            color: var(--text-muted);
+        }
+
+        .memory-facts-list {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 8px;
+        }
+
+        .memory-pill {
+            display: inline-flex;
+            align-items: center;
+            gap: 6px;
+            padding: 6px 10px;
+            border-radius: 12px;
+            background: var(--lavender-dim);
+            border: 1px solid var(--border);
+            font-size: 0.8rem;
+            color: var(--text-primary);
+        }
+
+        .memory-pill button {
+            border: none;
+            background: transparent;
+            color: var(--coral);
+            cursor: pointer;
+            font-weight: 700;
+            font-size: 0.85rem;
+            line-height: 1;
+        }
+
+        .memory-summary-box {
+            padding: 10px 12px;
+            border-radius: 14px;
+            background: var(--bg-chat);
+            border: 1px solid var(--border);
+            font-size: 0.85rem;
+            color: var(--text-secondary);
+            line-height: 1.45;
+            white-space: pre-wrap;
+        }
+
+        .memory-add-row {
+            display: flex;
+            gap: 6px;
+        }
+
+        .memory-add-row input {
+            flex: 1;
+            min-width: 0;
+            padding: 8px 12px;
+            border-radius: 14px;
+            border: 1px solid var(--border);
+            background: var(--bg-input);
+            color: var(--text-primary);
+            font-size: 0.85rem;
+        }
+
+        .memory-add-row button {
+            padding: 8px 14px;
+            border-radius: 14px;
+            border: none;
+            background: var(--coral);
+            color: white;
+            font-size: 0.82rem;
+            font-weight: 600;
+            cursor: pointer;
+        }
+
         /* ============================
            RESPONSIVE
            ============================ */
@@ -682,6 +836,7 @@
         <div class="header">
             <img src="/static/logo.png" alt="Avatar de Aika" class="header-avatar">
             <h1>Aika</h1>
+            <button type="button" class="btn-memory" id="memoryBtn" title="Ver lo que Aika recuerda">Memoria</button>
         </div>
         
         <!-- Zipper Divider -->
@@ -723,9 +878,33 @@
                 <button id="sendTextBtn" class="btn-send">Enviar</button>
             </div>
 
-            <div class="mode-toggle" id="modeToggle" role="switch" aria-checked="false" tabindex="0" aria-label="Activar escucha continua">
-                <div class="toggle-switch"></div>
-                <span id="modeLabel">Escucha continua (VAD)</span>
+            <div class="handsfree-bar">
+                <div class="mode-toggle" id="modeToggle" role="switch" aria-checked="false" tabindex="0" aria-label="Activar escucha continua">
+                    <div class="toggle-switch"></div>
+                    <span id="modeLabel">Escucha continua (VAD)</span>
+                </div>
+                <div class="mode-toggle" id="wakeWordToggle" role="switch" aria-checked="false" tabindex="0" aria-label="Exigir palabra de activación Aika">
+                    <div class="toggle-switch"></div>
+                    <span id="wakeWordLabel">Palabra clave: "{{ wake_word|default('aika')|capitalize }}"</span>
+                </div>
+            </div>
+        </div>
+
+        <div class="memory-modal" id="memoryModal" aria-hidden="true">
+            <div class="memory-card">
+                <div class="memory-card-header">
+                    <span>Memoria de Aika</span>
+                    <button type="button" class="memory-close" id="closeMemoryBtn">Cerrar</button>
+                </div>
+                <div class="memory-section-title">Datos persistentes</div>
+                <div class="memory-facts-list" id="memoryFactsList"></div>
+                <div class="memory-add-row">
+                    <input type="text" id="memoryKeyInput" placeholder="Dato (ej: nombre)">
+                    <input type="text" id="memoryValInput" placeholder="Valor (ej: Benja)">
+                    <button type="button" id="addMemoryBtn">Guardar</button>
+                </div>
+                <div class="memory-section-title">Resumen rodante</div>
+                <div class="memory-summary-box" id="memorySummaryBox">Sin resumen acumulado todavía.</div>
             </div>
         </div>
     </div>
@@ -746,6 +925,18 @@
         const audioControlsEl = document.getElementById('audioControls');
         const modeToggle = document.getElementById('modeToggle');
         const modeLabel = document.getElementById('modeLabel');
+        const wakeWordToggle = document.getElementById('wakeWordToggle');
+        const memoryBtn = document.getElementById('memoryBtn');
+        const memoryModal = document.getElementById('memoryModal');
+        const closeMemoryBtn = document.getElementById('closeMemoryBtn');
+        const memoryFactsList = document.getElementById('memoryFactsList');
+        const memorySummaryBox = document.getElementById('memorySummaryBox');
+        const memoryKeyInput = document.getElementById('memoryKeyInput');
+        const memoryValInput = document.getElementById('memoryValInput');
+        const addMemoryBtn = document.getElementById('addMemoryBtn');
+
+        const WAKE_WORD = {{ (wake_word|default('aika'))|tojson }};
+        const CONVERSATION_WINDOW_MS = {{ conversation_window_seconds|default(20) }} * 1000;
 
         // API Key from server-injected meta tag
         const apiKeyMeta = document.querySelector('meta[name="api-key"]');
@@ -763,11 +954,16 @@
         let currentAudio = null;
         let audioQueue = [];
         let audioPlaybackGeneration = 0;
+        let activeAbortController = null;
+        let activeTurnId = 0;
         
-        // VAD State
+        // VAD & Hands-free State
         let isVadActive = false;
         let myvad = null;
         let vadStream = null;
+        let wakeWordEnabled = localStorage.getItem('aika_wake_word') === '1';
+        let conversationActiveUntil = 0;
+        let conversationTimer = null;
 
         // ============================
         // Helpers
@@ -776,6 +972,68 @@
             status.textContent = text;
             status.classList.toggle('accent', isAccent);
         }
+
+        function isConversationWindowOpen() {
+            return Date.now() < conversationActiveUntil;
+        }
+
+        function refreshConversationWindow() {
+            if (!wakeWordEnabled) return;
+            conversationActiveUntil = Date.now() + CONVERSATION_WINDOW_MS;
+            if (conversationTimer) clearTimeout(conversationTimer);
+            conversationTimer = setTimeout(() => {
+                if (isVadActive && !currentAudio && !isProcessing) {
+                    setStatus(vadIdleStatus());
+                }
+            }, CONVERSATION_WINDOW_MS + 100);
+        }
+
+        function vadIdleStatus() {
+            if (!isVadActive) return 'Ya po, manda algo';
+            if (!wakeWordEnabled) return 'Escucha continua activa. ¡Habla nomás!';
+            if (isConversationWindowOpen()) return 'Conversación abierta (sigue hablando)...';
+            return `Esperando "${WAKE_WORD}"...`;
+        }
+
+        function cancelActiveTurn(updateIdleStatus = true) {
+            activeTurnId++;
+            if (activeAbortController) {
+                try { activeAbortController.abort(); } catch (_) {}
+                activeAbortController = null;
+            }
+            stopCurrentAudio(updateIdleStatus);
+            showThinking(false);
+            isProcessing = false;
+            sendTextBtn.disabled = false;
+            textInput.disabled = false;
+            if (!isVadActive) {
+                recordBtn.classList.remove('disabled');
+            }
+        }
+
+        function beginTurn() {
+            cancelActiveTurn(false);
+            activeAbortController = new AbortController();
+            return { turnId: activeTurnId, signal: activeAbortController.signal };
+        }
+
+        function syncWakeWordUI() {
+            wakeWordToggle.classList.toggle('active', wakeWordEnabled);
+            wakeWordToggle.setAttribute('aria-checked', wakeWordEnabled ? 'true' : 'false');
+        }
+        syncWakeWordUI();
+
+        wakeWordToggle.addEventListener('click', () => {
+            wakeWordEnabled = !wakeWordEnabled;
+            localStorage.setItem('aika_wake_word', wakeWordEnabled ? '1' : '0');
+            if (!wakeWordEnabled) {
+                conversationActiveUntil = 0;
+            }
+            syncWakeWordUI();
+            if (isVadActive && !currentAudio && !isProcessing) {
+                setStatus(vadIdleStatus());
+            }
+        });
 
         function getHeaders(extra = {}) {
             const h = { ...extra };
@@ -918,9 +1176,10 @@
             stopRecording();
         });
 
-        // Spacebar shortcut (only when text input is NOT focused)
+        // Spacebar shortcut (only when no text input is focused)
         document.addEventListener('keydown', (e) => {
-            if (e.code === 'Space' && document.activeElement !== textInput) {
+            const tag = document.activeElement?.tagName;
+            if (e.code === 'Space' && tag !== 'INPUT' && tag !== 'TEXTAREA') {
                 e.preventDefault();
                 if (isVadActive) {
                     toggleVAD(); // Toggle VAD off if pressed
@@ -932,7 +1191,8 @@
         });
 
         async function startRecording() {
-            if (isProcessing || isRecording) return;
+            if (isRecording) return;
+            cancelActiveTurn(false);
 
             try {
                 const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
@@ -949,9 +1209,6 @@
                 recordBtn.classList.add('recording');
                 canvas.classList.add('active');
                 setStatus('Te escucho, dale...', true);
-
-                // Stop any playing audio
-                stopCurrentAudio();
             } catch (err) {
                 setStatus('No me dejaste usar el micro, po');
                 addMessageToChat('error', 'No se pudo acceder al micrófono. Revisa los permisos del navegador.');
@@ -978,6 +1235,10 @@
             const audioBlob = new Blob(audioChunks, { type: 'audio/wav' });
             const formData = new FormData();
             formData.append('audio', audioBlob);
+            const { turnId, signal } = beginTurn();
+            isProcessing = true;
+            recordBtn.classList.add('disabled');
+            showThinking(true);
 
             try {
                 const headers = {};
@@ -986,13 +1247,16 @@
                 const response = await fetch('/audio?stream=1', {
                     method: 'POST',
                     body: formData,
-                    headers
+                    headers,
+                    signal,
                 });
+                if (turnId !== activeTurnId) return;
                 if (response.headers.get('content-type')?.includes('application/x-ndjson')) {
-                    await consumeAudioStream(response, true);
+                    await consumeAudioStream(response, true, turnId);
                     return;
                 }
                 const data = await response.json();
+                if (turnId !== activeTurnId) return;
 
                 showThinking(false);
 
@@ -1005,12 +1269,16 @@
                     addMessageToChat('error', data.error || 'Algo salió mal');
                 }
             } catch (err) {
+                if (err?.name === 'AbortError' || turnId !== activeTurnId) return;
                 showThinking(false);
                 setStatus('Se cayó el servidor, weón');
                 addMessageToChat('error', 'No se pudo conectar con el servidor');
             } finally {
-                isProcessing = false;
-                recordBtn.classList.remove('disabled');
+                if (turnId === activeTurnId) {
+                    if (activeAbortController?.signal === signal) activeAbortController = null;
+                    isProcessing = false;
+                    if (!isVadActive) recordBtn.classList.remove('disabled');
+                }
             }
         }
 
@@ -1024,8 +1292,9 @@
 
         async function sendText() {
             const text = textInput.value.trim();
-            if (!text || isProcessing) return;
+            if (!text) return;
 
+            const { turnId, signal } = beginTurn();
             addMessageToChat('user', text);
             textInput.value = '';
             sendTextBtn.disabled = true;
@@ -1035,20 +1304,20 @@
             setStatus('Estoy pensando, weón...', true);
             showThinking(true);
 
-            // Stop any playing audio
-            stopCurrentAudio();
-
             try {
                 const response = await fetch('/text?stream=1', {
                     method: 'POST',
                     headers: getHeaders({ 'Content-Type': 'application/json' }),
                     body: JSON.stringify({ text }),
+                    signal,
                 });
+                if (turnId !== activeTurnId) return;
                 if (response.headers.get('content-type')?.includes('application/x-ndjson')) {
-                    await consumeAudioStream(response, false);
+                    await consumeAudioStream(response, false, turnId);
                     return;
                 }
                 const data = await response.json();
+                if (turnId !== activeTurnId) return;
 
                 showThinking(false);
 
@@ -1060,64 +1329,95 @@
                     addMessageToChat('error', data.error || 'Algo salió mal');
                 }
             } catch (err) {
+                if (err?.name === 'AbortError' || turnId !== activeTurnId) return;
                 showThinking(false);
                 setStatus('Se cayó el servidor, weón');
                 addMessageToChat('error', 'No se pudo conectar con el servidor');
             } finally {
-                sendTextBtn.disabled = false;
-                textInput.disabled = false;
-                isProcessing = false;
-                recordBtn.classList.remove('disabled');
-                textInput.focus();
+                if (turnId === activeTurnId) {
+                    if (activeAbortController?.signal === signal) activeAbortController = null;
+                    sendTextBtn.disabled = false;
+                    textInput.disabled = false;
+                    isProcessing = false;
+                    if (!isVadActive) recordBtn.classList.remove('disabled');
+                    textInput.focus();
+                }
             }
         }
 
         // ============================
         // Audio Playback
         // ============================
-        async function consumeAudioStream(response, includeUserText) {
-            stopCurrentAudio();
+        async function consumeAudioStream(response, includeUserText, turnId = activeTurnId) {
+            stopCurrentAudio(false);
             const generation = audioPlaybackGeneration;
             const reader = response.body.getReader();
             const decoder = new TextDecoder();
             let pending = '';
+            let assistantBubble = null;
             let assistantContent = null;
 
+            function ensureAssistantBubble() {
+                if (!assistantBubble) {
+                    assistantBubble = addMessageToChat('assistant', '');
+                    assistantContent = assistantBubble.querySelector('.msg-content');
+                }
+                return assistantBubble;
+            }
+
             function handleEvent(line) {
-                if (!line.trim()) return;
+                if (!line.trim() || turnId !== activeTurnId) return;
                 const event = JSON.parse(line);
                 if (event.type === 'message_start') {
                     showThinking(false);
                     if (includeUserText && event.user_text) addMessageToChat('user', event.user_text);
-                    assistantContent = addMessageToChat('assistant', '').querySelector('.msg-content');
+                    ensureAssistantBubble();
+                } else if (event.type === 'tool') {
+                    const bubble = ensureAssistantBubble();
+                    const badge = document.createElement('div');
+                    badge.className = 'tool-badge';
+                    badge.textContent = `⚙ ${event.name}`;
+                    bubble.insertBefore(badge, assistantContent);
+                    scrollToBottom();
                 } else if (event.type === 'text_delta') {
-                    if (!assistantContent) {
-                        assistantContent = addMessageToChat('assistant', '').querySelector('.msg-content');
-                    }
+                    ensureAssistantBubble();
                     assistantContent.textContent += event.text;
                     scrollToBottom();
                 } else if (event.type === 'message') {
                     showThinking(false);
                     if (includeUserText && event.user_text) addMessageToChat('user', event.user_text);
-                    assistantContent = addMessageToChat('assistant', event.text).querySelector('.msg-content');
+                    assistantBubble = addMessageToChat('assistant', event.text);
+                    assistantContent = assistantBubble.querySelector('.msg-content');
                 } else if (event.type === 'audio') {
+                    refreshConversationWindow();
                     enqueueBotAudio(event.file, generation);
                 } else if (event.type === 'error') {
                     addMessageToChat('error', event.error || 'No se pudo generar el audio');
-                    setStatus('Ya po, manda algo');
+                    setStatus(vadIdleStatus());
                 }
             }
 
-            while (true) {
-                const { value, done } = await reader.read();
-                pending += decoder.decode(value || new Uint8Array(), { stream: !done });
-                const lines = pending.split('\n');
-                pending = lines.pop() || '';
-                lines.forEach(handleEvent);
-                if (done) break;
+            try {
+                while (true) {
+                    if (turnId !== activeTurnId) {
+                        reader.cancel().catch(() => {});
+                        return;
+                    }
+                    const { value, done } = await reader.read();
+                    if (turnId !== activeTurnId) {
+                        reader.cancel().catch(() => {});
+                        return;
+                    }
+                    pending += decoder.decode(value || new Uint8Array(), { stream: !done });
+                    const lines = pending.split('\n');
+                    pending = lines.pop() || '';
+                    lines.forEach(handleEvent);
+                    if (done) break;
+                }
+                if (pending.trim() && turnId === activeTurnId) handleEvent(pending);
+            } finally {
+                if (turnId === activeTurnId) showThinking(false);
             }
-            if (pending.trim()) handleEvent(pending);
-            showThinking(false);
         }
 
         function enqueueBotAudio(fileUrl, generation = audioPlaybackGeneration) {
@@ -1132,7 +1432,8 @@
             const next = audioQueue.shift();
             if (!next) {
                 audioControlsEl.classList.remove('active');
-                setStatus('Ya po, manda algo');
+                refreshConversationWindow();
+                setStatus(vadIdleStatus());
                 return;
             }
             if (next.generation !== audioPlaybackGeneration) {
@@ -1162,11 +1463,11 @@
         }
 
         function playBotAudio(fileUrl) {
-            stopCurrentAudio();
+            stopCurrentAudio(false);
             enqueueBotAudio(fileUrl, audioPlaybackGeneration);
         }
 
-        function stopCurrentAudio() {
+        function stopCurrentAudio(updateStatus = true) {
             audioPlaybackGeneration++;
             audioQueue = [];
             if (currentAudio) {
@@ -1175,10 +1476,10 @@
                 currentAudio = null;
             }
             audioControlsEl.classList.remove('active');
-            setStatus('Ya po, manda algo');
+            if (updateStatus) setStatus(vadIdleStatus());
         }
 
-        stopAudioBtn.addEventListener('click', stopCurrentAudio);
+        stopAudioBtn.addEventListener('click', () => cancelActiveTurn(true));
 
         // ============================
         // Continuous Listening (VAD)
@@ -1189,8 +1490,10 @@
             if (isVadActive) {
                 // Turn off
                 isVadActive = false;
+                conversationActiveUntil = 0;
                 modeToggle.classList.remove('active');
                 modeToggle.setAttribute('aria-checked', 'false');
+                cancelActiveTurn(false);
                 setStatus('Escucha continua apagada');
                 recordBtn.classList.remove('disabled', 'recording');
                 if (myvad) myvad.pause();
@@ -1218,15 +1521,21 @@
 
                     myvad = await vad.MicVAD.new({
                         stream: vadStream,
+                        positiveSpeechThreshold: 0.65,
+                        negativeSpeechThreshold: 0.4,
+                        minSpeechFrames: 4,
+                        redemptionFrames: 8,
                         onSpeechStart: () => {
-                            if (isProcessing) return; // Ignore if already processing something
-                            // Barge-in: user started speaking while bot was talking
-                            stopCurrentAudio();
+                            if (!isVadActive) return;
+                            // Barge-in real: corta audio, cancela el stream del servidor y escucha lo nuevo.
+                            if (currentAudio || audioQueue.length > 0 || activeAbortController) {
+                                cancelActiveTurn(false);
+                            }
                             setStatus('Te escucho...', true);
                             recordBtn.classList.add('recording');
                         },
                         onSpeechEnd: (audioFloat32Array) => {
-                            if (isProcessing || !isVadActive) return;
+                            if (!isVadActive) return;
                             recordBtn.classList.remove('recording');
                             setStatus('Espérate, procesando...', true);
                             sendVadAudio(audioFloat32Array);
@@ -1234,7 +1543,7 @@
                     });
                     
                     myvad.start();
-                    setStatus('Escucha continua activa. ¡Habla nomás!');
+                    setStatus(vadIdleStatus());
                 } catch (err) {
                     console.error("VAD Init Error:", err);
                     setStatus('Falló la escucha continua');
@@ -1282,7 +1591,7 @@
         async function sendVadAudio(audioFloat32Array) {
             // Check length to avoid sending noise blips (<0.5s is usually noise/breathing)
             if (audioFloat32Array.length < 16000 * 0.5) {
-                setStatus('Escucha continua activa');
+                setStatus(vadIdleStatus());
                 return;
             }
 
@@ -1290,42 +1599,135 @@
             const formData = new FormData();
             formData.append('audio', wavBlob);
 
+            const { turnId, signal } = beginTurn();
             isProcessing = true;
             showThinking(true);
+
+            const params = new URLSearchParams({ stream: '1' });
+            if (wakeWordEnabled) {
+                params.set('wake_word', '1');
+                if (isConversationWindowOpen()) {
+                    params.set('conversation_active', '1');
+                }
+            }
 
             try {
                 const headers = {};
                 if (API_KEY) headers['X-API-Key'] = API_KEY;
 
-                const response = await fetch('/audio?stream=1', {
+                const response = await fetch(`/audio?${params.toString()}`, {
                     method: 'POST',
                     body: formData,
-                    headers
+                    headers,
+                    signal,
                 });
+                if (turnId !== activeTurnId) return;
                 if (response.headers.get('content-type')?.includes('application/x-ndjson')) {
-                    await consumeAudioStream(response, true);
+                    refreshConversationWindow();
+                    await consumeAudioStream(response, true, turnId);
                     return;
                 }
                 const data = await response.json();
+                if (turnId !== activeTurnId) return;
 
                 showThinking(false);
 
+                if (data.result === 'ignored') {
+                    const heard = (data.user_text || '').slice(0, 26);
+                    setStatus(heard ? `Esperando "${WAKE_WORD}" (oí: "${heard}")` : vadIdleStatus());
+                    return;
+                }
+
                 if (data.result === 'ok') {
+                    refreshConversationWindow();
                     if (data.user_text) addMessageToChat('user', data.user_text);
                     addMessageToChat('assistant', data.text);
                     playBotAudio(data.file);
                 } else {
                     addMessageToChat('error', data.error || 'Algo salió mal');
-                    setStatus('Escucha continua activa');
+                    setStatus(vadIdleStatus());
                 }
             } catch (err) {
+                if (err?.name === 'AbortError' || turnId !== activeTurnId) return;
                 showThinking(false);
                 addMessageToChat('error', 'Error conectando al servidor');
-                setStatus('Escucha continua activa');
+                setStatus(vadIdleStatus());
             } finally {
-                isProcessing = false;
+                if (turnId === activeTurnId) {
+                    if (activeAbortController?.signal === signal) activeAbortController = null;
+                    isProcessing = false;
+                }
             }
         }
+
+        // ============================
+        // Memory Modal
+        // ============================
+        async function loadMemoriesUI() {
+            try {
+                const res = await fetch('/memories', { headers: getHeaders() });
+                const data = await res.json();
+                memoryFactsList.innerHTML = '';
+                const entries = Object.entries(data.memories || {});
+                if (entries.length === 0) {
+                    memoryFactsList.innerHTML = '<span style="font-size:0.82rem;color:var(--text-muted)">Todavía no guardo datos tuyos.</span>';
+                } else {
+                    for (const [k, v] of entries) {
+                        const pill = document.createElement('span');
+                        pill.className = 'memory-pill';
+                        const txt = document.createElement('span');
+                        txt.textContent = `${k}: ${v}`;
+                        const del = document.createElement('button');
+                        del.type = 'button';
+                        del.textContent = '×';
+                        del.title = `Olvidar ${k}`;
+                        del.addEventListener('click', async () => {
+                            await fetch('/memories', {
+                                method: 'DELETE',
+                                headers: getHeaders({ 'Content-Type': 'application/json' }),
+                                body: JSON.stringify({ key: k }),
+                            });
+                            loadMemoriesUI();
+                        });
+                        pill.appendChild(txt);
+                        pill.appendChild(del);
+                        memoryFactsList.appendChild(pill);
+                    }
+                }
+                memorySummaryBox.textContent = data.summary || 'Sin resumen acumulado todavía.';
+            } catch (err) {
+                memorySummaryBox.textContent = 'No se pudo cargar la memoria.';
+            }
+        }
+
+        memoryBtn.addEventListener('click', () => {
+            memoryModal.classList.add('open');
+            memoryModal.setAttribute('aria-hidden', 'false');
+            loadMemoriesUI();
+        });
+        closeMemoryBtn.addEventListener('click', () => {
+            memoryModal.classList.remove('open');
+            memoryModal.setAttribute('aria-hidden', 'true');
+        });
+        memoryModal.addEventListener('click', (e) => {
+            if (e.target === memoryModal) {
+                memoryModal.classList.remove('open');
+                memoryModal.setAttribute('aria-hidden', 'true');
+            }
+        });
+        addMemoryBtn.addEventListener('click', async () => {
+            const key = memoryKeyInput.value.trim();
+            const value = memoryValInput.value.trim();
+            if (!key || !value) return;
+            await fetch('/memories', {
+                method: 'POST',
+                headers: getHeaders({ 'Content-Type': 'application/json' }),
+                body: JSON.stringify({ key, value }),
+            });
+            memoryKeyInput.value = '';
+            memoryValInput.value = '';
+            loadMemoriesUI();
+        });
 
         // ============================
         // Visualizer

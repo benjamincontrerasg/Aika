@@ -16,13 +16,18 @@ from flask_limiter import Limiter
 from flask_limiter.util import get_remote_address
 
 import config
+import database
+import pc_tools
+import code_agent
+import computer_use
+from browser_tool import browser_automation
 from llm import LLM
+from memory import memory_manager
 from pc_command import PcCommand
+from rvc_client import rvc_client
 from transcriber import Transcriber
 from tts import TTS
 from weather import Weather
-import database
-from rvc_client import rvc_client
 
 # Add file handler for debugging — RotatingFileHandler to prevent unbounded growth.
 file_handler = logging.handlers.RotatingFileHandler(
@@ -47,10 +52,30 @@ def enable_wasm_threads(response):
     response.headers.setdefault("Cross-Origin-Embedder-Policy", "require-corp")
     return response
 
-# NOTE: If FLASK_SECRET_KEY is not set in .env, a random key is generated on
-# every restart, which invalidates all existing browser sessions. This is fine
-# for local desktop use but should be set to a fixed value in production.
-app.secret_key = os.getenv("FLASK_SECRET_KEY", os.urandom(24).hex())
+def _load_or_create_secret_key():
+    env_secret = os.getenv("FLASK_SECRET_KEY", "").strip()
+    if env_secret:
+        return env_secret
+    if "unittest" in sys.modules:
+        return os.urandom(24).hex()
+    secret_file = os.path.join(config.DATA_DIR, ".flask_secret")
+    try:
+        if os.path.exists(secret_file):
+            with open(secret_file, "r", encoding="utf-8") as f:
+                val = f.read().strip()
+                if val:
+                    return val
+        val = os.urandom(24).hex()
+        with open(secret_file, "w", encoding="utf-8") as f:
+            f.write(val)
+        return val
+    except OSError:
+        return os.urandom(24).hex()
+
+
+# Persistir la clave local en .flask_secret cuando no hay FLASK_SECRET_KEY en .env,
+# para no perder historial ni memorias al reiniciar la app de escritorio.
+app.secret_key = _load_or_create_secret_key()
 
 # Para evitar ventanas cmd al usar subprocess en Windows
 import sys
@@ -174,7 +199,12 @@ def before_request_cleanup():
 
 @app.route("/")
 def index():
-    return render_template("recorder.html", api_key=config.API_KEY)
+    return render_template(
+        "recorder.html",
+        api_key=config.API_KEY,
+        wake_word=config.WAKE_WORD,
+        conversation_window_seconds=config.CONVERSATION_WINDOW_SECONDS,
+    )
 
 
 @app.route("/history", methods=["GET"])
@@ -187,13 +217,108 @@ def history_route():
     return jsonify({"messages": history, "total": total, "offset": offset, "limit": limit})
 
 
+@app.route("/memories", methods=["GET", "POST", "DELETE"])
+@require_api_key
+def memories_route():
+    sid = get_sid()
+    if request.method == "GET":
+        return jsonify({
+            "memories": database.get_memories(sid),
+            "summary": database.get_summary(sid)["summary"],
+        })
+    data = request.get_json(silent=True) or {}
+    if request.method == "POST":
+        ok = database.upsert_memory(sid, data.get("key"), data.get("value"))
+        if not ok:
+            return jsonify({"error": "Debes indicar 'key' y 'value'"}), 400
+        return jsonify({"result": "ok", "memories": database.get_memories(sid)})
+    # DELETE
+    if data.get("clear_summary"):
+        database.update_summary(sid, "", 0)
+        return jsonify({"result": "ok", "summary": ""})
+    ok = database.delete_memory(sid, data.get("key"))
+    return jsonify({"result": "ok", "deleted": ok, "memories": database.get_memories(sid)})
+
+
 # --- Tool executors registry ---
 # Maps tool names to callables that receive args and return a result dict.
 # Adding a new tool only requires a new entry here + in llm.get_tools().
 TOOL_EXECUTORS = {
     "get_weather": lambda args: weather.get(args.get("ubicacion")),
     "open_desktop_app": lambda args: _execute_open_app(args),
+    "control_volume": lambda args: pc_tools.control_volume(args.get("action"), args.get("level")),
+    "media_control": lambda args: pc_tools.media_control(args.get("action")),
+    "open_url": lambda args: pc_tools.open_url(args.get("url")),
+    "search_files": lambda args: pc_tools.search_files(
+        args.get("query"), args.get("directory"), args.get("max_results", 15)
+    ),
+    "clipboard_read": lambda _args: pc_tools.clipboard_read(),
+    "clipboard_write": lambda args: pc_tools.clipboard_write(args.get("text")),
+    "take_screenshot": lambda args: pc_tools.take_screenshot(args.get("analyze_question")),
+    "type_text": lambda args: pc_tools.type_text(args.get("text"), args.get("press_enter", False)),
+    "browser_action": lambda args: browser_automation.run_action(
+        args.get("action"),
+        url=args.get("url"),
+        selector=args.get("selector"),
+        text=args.get("text"),
+        key=args.get("key"),
+    ),
+    "delegate_coding_task": lambda args: code_agent.run_coding_task(
+        args.get("task"),
+        project_dir=args.get("project_dir"),
+        session_id=args.get("session_id"),
+    ),
+    "computer_use": lambda args: computer_use.run_computer_use(
+        args.get("task"),
+        max_steps=args.get("max_steps"),
+    ),
 }
+
+
+def _build_tool_executors(sid):
+    def _remember(args):
+        ok = database.upsert_memory(sid, args.get("key"), args.get("value"))
+        return {
+            "success": ok,
+            "key": args.get("key"),
+            "value": args.get("value"),
+            "message": "Dato guardado" if ok else "No pude guardar ese dato",
+        }
+
+    def _forget(args):
+        ok = database.delete_memory(sid, args.get("key"))
+        return {"success": ok, "key": args.get("key")}
+
+    return {
+        **TOOL_EXECUTORS,
+        "remember_fact": _remember,
+        "forget_fact": _forget,
+    }
+
+
+def _extract_wake_word_command(text, wake_word=None):
+    """Detecta la palabra de activación (ej: 'Aika...') y devuelve (matched, comando)."""
+    raw = (text or "").strip()
+    if not raw:
+        return False, ""
+    target = re.escape((wake_word or config.WAKE_WORD or "aika").strip().lower())
+    # Variantes fonéticas frecuentes en Whisper para "Aika"
+    variants = f"(?:{target}|aika|ayka|aica|ayca|ika)"
+    pattern = re.compile(
+        rf"^\s*(?:(?:oye|hey|eh|hola|oiga|buenas)\s+)*{variants}\b[,.:;!?\-]*\s*(.*)$",
+        re.IGNORECASE | re.DOTALL,
+    )
+    match = pattern.match(raw)
+    if match:
+        return True, match.group(1).strip()
+
+    # También detectar si la palabra clave aparece después de una muletilla corta
+    inline = re.search(rf"\b{variants}\b[,.:;!?\-]*\s*(.*)$", raw, re.IGNORECASE | re.DOTALL)
+    if inline:
+        prefix = raw[:inline.start()].strip()
+        if len(prefix.split()) <= 2:
+            return True, inline.group(1).strip()
+    return False, raw
 
 
 def _execute_open_app(args):
@@ -288,6 +413,9 @@ def _stream_llm_and_tts(text_input, sid):
     def generate():
         started = time.perf_counter()
         history = database.get_history(sid)
+        memories = database.get_memories(sid)
+        summary = database.get_summary(sid)["summary"]
+        executors = _build_tool_executors(sid)
         t_llm_start = time.perf_counter()
         req_id = uuid.uuid4().hex
         response_parts = []
@@ -296,8 +424,13 @@ def _stream_llm_and_tts(text_input, sid):
         audio_index = 0
         first_sentence = True
         tts_time = ffmpeg_time = rvc_time = 0.0
+        used_tools = []
+        token_stream = None
 
         yield json.dumps({"type": "message_start", "user_text": text_input}, ensure_ascii=False) + "\n"
+
+        def on_tool_call(name, _args):
+            used_tools.append(name)
 
         def render_phrase(phrase):
             nonlocal audio_index, tts_time, ffmpeg_time, rvc_time
@@ -323,13 +456,17 @@ def _stream_llm_and_tts(text_input, sid):
             return sentences, buffer
 
         try:
-            token_stream = LLM(history).stream_tool_loop(text_input, TOOL_EXECUTORS)
+            token_stream = LLM(history, memories=memories, summary=summary).stream_tool_loop(
+                text_input, executors, on_tool_call=on_tool_call
+            )
             while True:
                 try:
                     delta = next(token_stream)
                 except StopIteration as completed:
                     final_text = completed.value or ""
                     break
+                while used_tools:
+                    yield json.dumps({"type": "tool", "name": used_tools.pop(0)}, ensure_ascii=False) + "\n"
                 response_parts.append(delta)
                 sentence_buffer += delta
                 yield json.dumps({"type": "text_delta", "text": delta}, ensure_ascii=False) + "\n"
@@ -356,8 +493,17 @@ def _stream_llm_and_tts(text_input, sid):
                 response_parts.append(final_text)
                 sentence_buffer = final_text
                 yield json.dumps({"type": "text_delta", "text": final_text}, ensure_ascii=False) + "\n"
+        finally:
+            if token_stream is not None and hasattr(token_stream, "close"):
+                try:
+                    token_stream.close()
+                except Exception:
+                    pass
         t_llm = time.perf_counter() - t_llm_start
         response_text = "".join(response_parts) or final_text or "..."
+
+        while used_tools:
+            yield json.dumps({"type": "tool", "name": used_tools.pop(0)}, ensure_ascii=False) + "\n"
 
         # SDKs normally expose every text delta. This fallback also handles a
         # final response containing text but no text_stream deltas.
@@ -379,6 +525,7 @@ def _stream_llm_and_tts(text_input, sid):
 
         database.save_message(sid, "user", text_input)
         database.save_message(sid, "assistant", response_text)
+        memory_manager.maybe_update_memory_async(sid)
         timings = {
             "llm": round(t_llm, 2),
             "tts": round(tts_time, 2),
@@ -411,14 +558,17 @@ def _process_llm_and_tts(text_input, sid):
     """Lógica compartida entre /audio y /text: LLM → TTS → archivo de audio."""
     t_start = time.perf_counter()
     history = database.get_history(sid)
+    memories = database.get_memories(sid)
+    summary = database.get_summary(sid)["summary"]
+    executors = _build_tool_executors(sid)
     req_id = uuid.uuid4().hex
     static_response = os.path.join(config.STATIC_DIR, f"{req_id}_response.wav")
 
     # 1. LLM — generic tool loop: keeps calling the API while there are tool_use blocks.
     t_llm_start = time.perf_counter()
-    llm_instance = LLM(history)
+    llm_instance = LLM(history, memories=memories, summary=summary)
     try:
-        response_text = llm_instance.run_tool_loop(text_input, TOOL_EXECUTORS)
+        response_text = llm_instance.run_tool_loop(text_input, executors)
 
     except Exception:
         logger.exception("Error al procesar el LLM")
@@ -427,6 +577,7 @@ def _process_llm_and_tts(text_input, sid):
 
     database.save_message(sid, "user", text_input)
     database.save_message(sid, "assistant", response_text)
+    memory_manager.maybe_update_memory_async(sid)
 
     t_tts = 0.0
     t_ffmpeg = 0.0
@@ -494,6 +645,21 @@ def audio():
     text_input = transcriber.transcribe(audio_file)
     if not text_input:
         return jsonify({"error": "No se pudo transcribir el audio"}), 400
+
+    wake_word_mode = (request.args.get("wake_word") or request.form.get("wake_word")) == "1"
+    conversation_active = (
+        request.args.get("conversation_active") or request.form.get("conversation_active")
+    ) == "1"
+    if wake_word_mode and not conversation_active:
+        matched, command_text = _extract_wake_word_command(text_input)
+        if not matched:
+            return jsonify({
+                "result": "ignored",
+                "reason": "no_wake_word",
+                "user_text": text_input,
+            }), 200
+        if command_text:
+            text_input = command_text
 
     if request.args.get("stream") == "1":
         return _stream_llm_and_tts(text_input, sid)

@@ -94,6 +94,26 @@ STATIC_DIR = os.path.join(BASE_DIR, "static")
 
 MAX_AUDIO_SIZE_BYTES = int(os.getenv("MAX_AUDIO_SIZE_BYTES", str(15 * 1024 * 1024)))  # 15 MB
 HISTORY_MAX_MESSAGES = int(os.getenv("HISTORY_MAX_MESSAGES", "10"))
+SUMMARY_BATCH_SIZE = int(os.getenv("SUMMARY_BATCH_SIZE", "6"))
+LLM_SUMMARY_MODEL = os.getenv("LLM_SUMMARY_MODEL") or LLM_MODEL
+
+# --- Palabra de activación (manos libres) ---
+WAKE_WORD = (os.getenv("WAKE_WORD") or "aika").strip().lower()
+CONVERSATION_WINDOW_SECONDS = int(os.getenv("CONVERSATION_WINDOW_SECONDS", "20"))
+
+# --- Control del PC y herramientas ---
+ENABLE_PC_TOOLS = _bool_env("ENABLE_PC_TOOLS", default=True)
+ENABLE_BROWSER_TOOL = _bool_env("ENABLE_BROWSER_TOOL", default=True)
+BROWSER_HEADLESS = _bool_env("BROWSER_HEADLESS", default=False)
+ENABLE_CODE_AGENT = _bool_env("ENABLE_CODE_AGENT", default=True)
+CODE_AGENT_DEFAULT_DIR = os.getenv("CODE_AGENT_DEFAULT_DIR") or DATA_DIR
+CODE_AGENT_ALLOWED_ROOTS = os.getenv("CODE_AGENT_ALLOWED_ROOTS", "")
+CODE_AGENT_TIMEOUT = int(os.getenv("CODE_AGENT_TIMEOUT", "300"))
+CODE_AGENT_MAX_BUDGET_USD = float(os.getenv("CODE_AGENT_MAX_BUDGET_USD", "2.0"))
+CODE_AGENT_PERMISSION_MODE = os.getenv("CODE_AGENT_PERMISSION_MODE") or "acceptEdits"
+ENABLE_COMPUTER_USE = _bool_env("ENABLE_COMPUTER_USE", default=True)
+COMPUTER_USE_MODEL = os.getenv("COMPUTER_USE_MODEL") or LLM_MODEL
+COMPUTER_USE_MAX_STEPS = int(os.getenv("COMPUTER_USE_MAX_STEPS", "12"))
 
 # Antigüedad máxima (en segundos) de los WAV en static/ antes de ser limpiados.
 AUDIO_CLEANUP_MAX_AGE = int(os.getenv("AUDIO_CLEANUP_MAX_AGE", str(60 * 60)))  # 1 hora

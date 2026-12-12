@@ -25,6 +25,25 @@ def init_db():
         )
     ''')
     cursor.execute('CREATE INDEX IF NOT EXISTS idx_session ON messages(session_id)')
+    cursor.execute('''
+        CREATE TABLE IF NOT EXISTS memories (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            session_id TEXT NOT NULL,
+            key TEXT NOT NULL,
+            value TEXT NOT NULL,
+            updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+            UNIQUE(session_id, key)
+        )
+    ''')
+    cursor.execute('CREATE INDEX IF NOT EXISTS idx_memories_session ON memories(session_id)')
+    cursor.execute('''
+        CREATE TABLE IF NOT EXISTS conversation_summaries (
+            session_id TEXT PRIMARY KEY,
+            summary TEXT NOT NULL DEFAULT '',
+            last_message_id INTEGER NOT NULL DEFAULT 0,
+            updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+        )
+    ''')
     conn.commit()
     conn.close()
 
@@ -107,6 +126,118 @@ def get_message_count(session_id):
     count = cursor.fetchone()[0]
     conn.close()
     return count
+
+
+def upsert_memory(session_id, key, value):
+    """Guarda o actualiza un dato persistente asociado a la sesión."""
+    clean_key = (key or "").strip().lower()
+    clean_val = (value or "").strip()
+    if not clean_key or not clean_val:
+        return False
+    conn = _connect()
+    cursor = conn.cursor()
+    cursor.execute('''
+        INSERT INTO memories (session_id, key, value, updated_at)
+        VALUES (?, ?, ?, CURRENT_TIMESTAMP)
+        ON CONFLICT(session_id, key) DO UPDATE SET
+            value = excluded.value,
+            updated_at = CURRENT_TIMESTAMP
+    ''', (session_id, clean_key, clean_val))
+    conn.commit()
+    conn.close()
+    return True
+
+
+def delete_memory(session_id, key):
+    """Elimina un dato persistente por clave."""
+    clean_key = (key or "").strip().lower()
+    if not clean_key:
+        return False
+    conn = _connect()
+    cursor = conn.cursor()
+    cursor.execute(
+        'DELETE FROM memories WHERE session_id = ? AND key = ?',
+        (session_id, clean_key),
+    )
+    deleted = cursor.rowcount > 0
+    conn.commit()
+    conn.close()
+    return deleted
+
+
+def get_memories(session_id):
+    """Devuelve un dict {key: value} con todos los datos persistentes de la sesión."""
+    conn = _connect()
+    cursor = conn.cursor()
+    cursor.execute(
+        'SELECT key, value FROM memories WHERE session_id = ? ORDER BY updated_at ASC, id ASC',
+        (session_id,),
+    )
+    rows = cursor.fetchall()
+    conn.close()
+    return {row[0]: row[1] for row in rows}
+
+
+def get_summary(session_id):
+    """Devuelve {'summary': str, 'last_message_id': int} para la sesión."""
+    conn = _connect()
+    cursor = conn.cursor()
+    cursor.execute(
+        'SELECT summary, last_message_id FROM conversation_summaries WHERE session_id = ?',
+        (session_id,),
+    )
+    row = cursor.fetchone()
+    conn.close()
+    if not row:
+        return {"summary": "", "last_message_id": 0}
+    return {"summary": row[0] or "", "last_message_id": int(row[1] or 0)}
+
+
+def update_summary(session_id, summary, last_message_id):
+    """Guarda o actualiza el resumen rodante de la sesión."""
+    conn = _connect()
+    cursor = conn.cursor()
+    cursor.execute('''
+        INSERT INTO conversation_summaries (session_id, summary, last_message_id, updated_at)
+        VALUES (?, ?, ?, CURRENT_TIMESTAMP)
+        ON CONFLICT(session_id) DO UPDATE SET
+            summary = excluded.summary,
+            last_message_id = excluded.last_message_id,
+            updated_at = CURRENT_TIMESTAMP
+    ''', (session_id, (summary or "").strip(), int(last_message_id)))
+    conn.commit()
+    conn.close()
+
+
+def get_unsummarized_messages(session_id, keep_recent=config.HISTORY_MAX_MESSAGES):
+    """Devuelve [(id, role, content), ...] de mensajes anteriores a la ventana reciente
+    que todavía no fueron incluidos en el resumen rodante."""
+    last_id = get_summary(session_id)["last_message_id"]
+    conn = _connect()
+    cursor = conn.cursor()
+    if keep_recent > 0:
+        cursor.execute('''
+            SELECT id, role, content FROM messages
+            WHERE session_id = ?
+              AND id > ?
+              AND id NOT IN (
+                  SELECT id FROM messages
+                  WHERE session_id = ?
+                  ORDER BY id DESC
+                  LIMIT ?
+              )
+            ORDER BY id ASC
+        ''', (session_id, last_id, session_id, keep_recent))
+    else:
+        cursor.execute('''
+            SELECT id, role, content FROM messages
+            WHERE session_id = ? AND id > ?
+            ORDER BY id ASC
+        ''', (session_id, last_id))
+    rows = cursor.fetchall()
+    conn.close()
+    return rows
+
 
 # Inicializar la base de datos la primera vez que se importa este módulo
 init_db()

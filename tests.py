@@ -743,5 +743,272 @@ class TestStreamErrorPaths(unittest.TestCase):
         self.assertEqual([len(c) for c in _split_text_for_tts("x" * 500, max_chars=200)], [200, 200, 100])
 
 
+# =============================================================================
+# database.py & memory.py — persistent facts and rolling summary
+# =============================================================================
+
+class TestMemorySystem(unittest.TestCase):
+    def setUp(self):
+        import tempfile
+        import database as db_module
+        self.db = db_module
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.db_patch = patch.object(db_module, "DB_PATH", os.path.join(tmp.name, "test.db"))
+        self.db_patch.start()
+        self.addCleanup(self.db_patch.stop)
+        db_module.init_db()
+
+    def test_memories_crud(self):
+        self.assertTrue(self.db.upsert_memory("s1", "Nombre", "Benja"))
+        self.assertTrue(self.db.upsert_memory("s1", "editor", "VS Code"))
+        self.assertEqual(self.db.get_memories("s1"), {"nombre": "Benja", "editor": "VS Code"})
+        self.assertTrue(self.db.delete_memory("s1", "editor"))
+        self.assertEqual(self.db.get_memories("s1"), {"nombre": "Benja"})
+
+    def test_rolling_summary_updates_from_older_messages(self):
+        from memory import MemoryManager
+        for i in range(8):
+            role = "user" if i % 2 == 0 else "assistant"
+            self.db.save_message("s2", role, f"mensaje {i}")
+
+        fake_client = MagicMock()
+        fake_client.messages.create.return_value = FakeResponse(content=[
+            FakeContentBlock(
+                type="text",
+                text='{"summary": "El usuario saludó y preguntó varias cosas.", "facts": {"nombre": "Benja"}}',
+            )
+        ])
+
+        with patch("config.HISTORY_MAX_MESSAGES", 4), patch("config.SUMMARY_BATCH_SIZE", 4):
+            mgr = MemoryManager(client=fake_client)
+            updated = mgr.update_memory_sync("s2")
+
+        self.assertTrue(updated)
+        summary_data = self.db.get_summary("s2")
+        self.assertEqual(summary_data["summary"], "El usuario saludó y preguntó varias cosas.")
+        self.assertEqual(summary_data["last_message_id"], 4)
+        self.assertEqual(self.db.get_memories("s2"), {"nombre": "Benja"})
+        self.assertEqual(self.db.get_unsummarized_messages("s2", keep_recent=4), [])
+
+    def test_llm_build_system_prompt_includes_memories_and_summary(self):
+        from llm import LLM
+        llm = LLM([], memories={"nombre": "Benja"}, summary="Hablaron de Python.")
+        sys_prompt = llm.build_system_prompt()
+        self.assertIn("Eres Aika", sys_prompt)
+        self.assertIn("nombre: Benja", sys_prompt)
+        self.assertIn("Hablaron de Python.", sys_prompt)
+
+
+# =============================================================================
+# app.py — wake word, /memories endpoint, and stream cancellation
+# =============================================================================
+
+class TestHandsFreeAndMemoriesAPI(unittest.TestCase):
+    def test_extract_wake_word_command(self):
+        from app import _extract_wake_word_command
+        self.assertEqual(_extract_wake_word_command("Aika, ¿qué hora es?"), (True, "¿qué hora es?"))
+        self.assertEqual(_extract_wake_word_command("Oye ayka abre steam"), (True, "abre steam"))
+        self.assertEqual(_extract_wake_word_command("Aika"), (True, ""))
+        self.assertEqual(_extract_wake_word_command("quiero un café"), (False, "quiero un café"))
+
+    def test_audio_wake_word_ignores_speech_without_wake_word(self):
+        import io
+        from app import app
+        import app as app_module
+
+        was_enabled = app_module.limiter.enabled
+        app_module.limiter.enabled = False
+        self.addCleanup(setattr, app_module.limiter, "enabled", was_enabled)
+
+        with patch.object(app_module.config, "API_KEY", ""), \
+             patch.object(app_module.transcriber, "transcribe", return_value="hola qué tal"):
+            with app.test_client() as client:
+                res = client.post(
+                    "/audio?stream=1&wake_word=1",
+                    data={"audio": (io.BytesIO(b"RIFFdata"), "test.wav")},
+                    content_type="multipart/form-data",
+                )
+                data = res.get_json()
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(data["result"], "ignored")
+        self.assertEqual(data["reason"], "no_wake_word")
+
+    def test_memories_endpoint_crud(self):
+        import tempfile
+        import database as db_module
+        from app import app
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.object(db_module, "DB_PATH", os.path.join(tmp, "mem.db")), \
+                 patch("config.API_KEY", ""):
+                db_module.init_db()
+                with app.test_client() as client:
+                    post = client.post("/memories", json={"key": "ciudad", "value": "Santiago"})
+                    self.assertEqual(post.status_code, 200)
+                    get = client.get("/memories")
+                    self.assertEqual(get.get_json()["memories"], {"ciudad": "Santiago"})
+                    delete = client.delete("/memories", json={"key": "ciudad"})
+                    self.assertEqual(delete.get_json()["memories"], {})
+
+    def test_closing_stream_closes_llm_generator(self):
+        import tempfile
+        import app as app_module
+
+        closed = [False]
+
+        def gen():
+            try:
+                yield "Primera frase."
+                yield " Segunda frase."
+            finally:
+                closed[0] = True
+
+        with tempfile.TemporaryDirectory() as root:
+            temp_path = os.path.join(root, "temp")
+            static_path = os.path.join(root, "static")
+            os.makedirs(temp_path)
+            os.makedirs(static_path)
+            with patch.object(app_module.config, "TEMP_DIR", temp_path), \
+                 patch.object(app_module.config, "STATIC_DIR", static_path), \
+                 patch.object(app_module.config, "USE_RVC", False), \
+                 patch.object(app_module.database, "get_history", return_value=[]), \
+                 patch.object(app_module.database, "get_memories", return_value={}), \
+                 patch.object(app_module.database, "get_summary", return_value={"summary": ""}), \
+                 patch.object(app_module.database, "save_message"), \
+                 patch.object(app_module, "LLM") as mock_llm, \
+                 patch.object(app_module.tts, "process", return_value=True), \
+                 patch.object(app_module.subprocess, "run"):
+                mock_llm.return_value.stream_tool_loop.return_value = gen()
+                with app_module.app.test_request_context("/"):
+                    resp = app_module._stream_llm_and_tts("hola", "sid")
+                    it = iter(resp.response)
+                    next(it)
+                    next(it)
+                    resp.close()
+        self.assertTrue(closed[0])
+
+
+# =============================================================================
+# PC Control — pc_tools.py, browser_tool.py, code_agent.py, computer_use.py
+# =============================================================================
+
+class TestPCControlTools(unittest.TestCase):
+    def test_open_url_validates_scheme(self):
+        import pc_tools
+        with patch("pc_tools.webbrowser.open", return_value=True) as mock_open:
+            ok = pc_tools.open_url("https://example.com")
+            self.assertTrue(ok["success"])
+            mock_open.assert_called_once_with("https://example.com")
+
+            bad = pc_tools.open_url("file:///C:/Windows/System32/cmd.exe")
+            self.assertFalse(bad["success"])
+            bad_js = pc_tools.open_url("javascript:alert(1)")
+            self.assertFalse(bad_js["success"])
+
+    def test_search_files_finds_match_and_blocks_outside_home(self):
+        import tempfile
+        import pc_tools
+
+        with tempfile.TemporaryDirectory() as tmp:
+            sample = os.path.join(tmp, "proyecto_aika.txt")
+            with open(sample, "w", encoding="utf-8") as f:
+                f.write("hola")
+            with patch("pc_tools._allowed_search_roots", return_value=[os.path.realpath(tmp)]):
+                res = pc_tools.search_files("aika", directory=tmp)
+                self.assertTrue(res["success"])
+                self.assertEqual(res["matches"], [os.path.realpath(sample)])
+
+                blocked = pc_tools.search_files("cmd", directory=r"C:\Windows\System32")
+                self.assertFalse(blocked["success"])
+
+    def test_media_and_volume_controls(self):
+        import pc_tools
+        with patch("pc_tools.sys.platform", "win32"), patch("pc_tools._press_vk") as mock_vk:
+            self.assertTrue(pc_tools.media_control("play_pause")["success"])
+            mock_vk.assert_called_with(pc_tools.VK_MEDIA_PLAY_PAUSE)
+            self.assertTrue(pc_tools.control_volume("mute")["success"])
+            self.assertFalse(pc_tools.control_volume("invalid")["success"])
+
+    def test_take_screenshot_and_vision_analysis(self):
+        import pc_tools
+        fake_client = MagicMock()
+        fake_client.messages.create.return_value = FakeResponse(
+            content=[FakeContentBlock(type="text", text="Veo VS Code abierto.")]
+        )
+        with patch("pc_tools.capture_screenshot_bytes", return_value=(b"png", 1280, 720, 1920, 1080)), \
+             patch("pc_tools.Anthropic", return_value=fake_client), \
+             patch("config.ANTHROPIC_API_KEY", "test-key"):
+            res = pc_tools.take_screenshot("¿Qué hay en pantalla?")
+        self.assertTrue(res["success"])
+        self.assertEqual(res["description"], "Veo VS Code abierto.")
+        if os.path.exists(res["path"]):
+            os.remove(res["path"])
+
+    def test_browser_action_validates_url(self):
+        from browser_tool import BrowserAutomation
+        ba = BrowserAutomation()
+        bad = ba.run_action("goto", url="file:///etc/passwd")
+        self.assertFalse(bad["success"])
+        invalid = ba.run_action("rm_rf")
+        self.assertFalse(invalid["success"])
+
+    def test_code_agent_runs_claude_headless(self):
+        import tempfile
+        import code_agent
+
+        with tempfile.TemporaryDirectory() as proj:
+            proc = MagicMock(
+                returncode=0,
+                stdout=json.dumps({
+                    "result": "Bug del login corregido.",
+                    "session_id": "sess-1",
+                    "total_cost_usd": 0.05,
+                    "duration_ms": 1200,
+                    "is_error": False,
+                }),
+                stderr="",
+            )
+            with patch("code_agent.shutil.which", return_value="claude"), \
+                 patch("code_agent.subprocess.run", return_value=proc) as mock_run, \
+                 patch("config.CODE_AGENT_ALLOWED_ROOTS", proj):
+                res = code_agent.run_coding_task("arregla el bug del login", project_dir=proj)
+                self.assertTrue(res["success"])
+                self.assertEqual(res["summary"], "Bug del login corregido.")
+                self.assertEqual(res["session_id"], "sess-1")
+                self.assertIn("-p", mock_run.call_args.args[0])
+
+                blocked = code_agent.run_coding_task("algo", project_dir=r"C:\Windows")
+                self.assertFalse(blocked["success"])
+
+    def test_computer_use_model_tool_selection_and_loop(self):
+        import computer_use
+        tools5, headers5, mode5 = computer_use.select_computer_tool_spec("claude-sonnet-5-5", 1280, 720)
+        self.assertEqual(tools5, [{"type": "computer_toolset_20260801"}])
+        self.assertIsNone(headers5)
+        self.assertEqual(mode5, "toolset_20260801")
+
+        tools4, headers4, mode4 = computer_use.select_computer_tool_spec("claude-sonnet-4-6", 1280, 720)
+        self.assertEqual(tools4[0]["type"], "computer_20251124")
+        self.assertEqual(headers4, {"anthropic-beta": "computer-use-2025-11-24"})
+        self.assertEqual(mode4, "computer_20251124")
+
+        fake_client = MagicMock()
+        fake_client.messages.create.side_effect = [
+            FakeResponse(content=[
+                FakeContentBlock(type="tool_use", name="left_click", input={"coordinate": [640, 360]}, id="cu_1")
+            ]),
+            FakeResponse(content=[FakeContentBlock(type="text", text="Hice clic en el botón.")]),
+        ]
+        with patch("pc_tools.capture_screenshot_bytes", return_value=(b"png", 1280, 720, 1920, 1080)), \
+             patch("computer_use._exec_mouse_action", return_value="left_click") as mock_exec, \
+             patch("computer_use.time.sleep"), \
+             patch("config.COMPUTER_USE_MODEL", "claude-sonnet-5-5"):
+            res = computer_use.run_computer_use("haz clic en aceptar", max_steps=3, client=fake_client)
+        self.assertTrue(res["success"])
+        self.assertEqual(res["summary"], "Hice clic en el botón.")
+        mock_exec.assert_called_once()
+
+
 if __name__ == "__main__":
     unittest.main()
