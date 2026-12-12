@@ -128,3 +128,50 @@ class LLM:
             (block for block in response.content if block.type == "text"), None
         )
         return text_block.text if text_block else "Se me trabó el cerebro con tantas herramientas, intenta de nuevo."
+
+    def stream_tool_loop(self, user_text, tool_executors, max_iterations=MAX_TOOL_ITERATIONS):
+        """Yield text deltas as Anthropic generates them, handling tool calls between turns."""
+        messages = self.conversation_history + [{"role": "user", "content": user_text}]
+        response_text = ""
+
+        for iteration in range(max_iterations):
+            turn_text = ""
+            with self.client.messages.stream(
+                model=self.model,
+                system=SYSTEM_PROMPT,
+                messages=messages,
+                tools=self.get_tools(),
+                max_tokens=self.max_tokens,
+            ) as stream:
+                for delta in stream.text_stream:
+                    turn_text += delta
+                    response_text += delta
+                    yield delta
+                response = stream.get_final_message()
+
+            tool_uses = [block for block in response.content if block.type == "tool_use"]
+            if not tool_uses:
+                return turn_text or response_text or "..."
+
+            messages.append({"role": "assistant", "content": response.content})
+            tool_results = []
+            for tool_use in tool_uses:
+                executor = tool_executors.get(tool_use.name)
+                if executor:
+                    try:
+                        result = executor(tool_use.input)
+                    except Exception:
+                        logger.exception("Error executing tool %s", tool_use.name)
+                        result = {"error": f"Error al ejecutar {tool_use.name}"}
+                else:
+                    logger.warning("Unknown tool requested: %s", tool_use.name)
+                    result = {"error": f"Herramienta desconocida: {tool_use.name}"}
+                tool_results.append({
+                    "type": "tool_result",
+                    "tool_use_id": tool_use.id,
+                    "content": json.dumps(result),
+                })
+            messages.append({"role": "user", "content": tool_results})
+
+        logger.warning("Streaming tool loop hit max iterations (%d)", max_iterations)
+        return response_text or "Se me trabó el cerebro con tantas herramientas, intenta de nuevo."

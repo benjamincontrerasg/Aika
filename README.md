@@ -43,7 +43,7 @@ de `.env.example` están comentadas.
 
 ### TTS con Kokoro (voz local)
 
-Por defecto Aika usa ElevenLabs (requiere API key). Kokoro genera la voz localmente y evita enviar el texto a ElevenLabs. Aika todavía necesita internet para Groq y Anthropic. La escucha continua también carga ONNX Runtime desde jsDelivr con una versión fija, así que esa función requiere conexión. Puedes usar [Kokoro TTS](https://github.com/hexgrad/kokoro):
+Por defecto Aika usa ElevenLabs (requiere API key). Kokoro genera la voz localmente y evita enviar el texto a ElevenLabs. La escucha continua incluye localmente ONNX Runtime, el modelo Silero y los archivos del VAD, así que esa función no depende de jsDelivr. Aika sigue necesitando internet para Groq y Anthropic. Puedes usar [Kokoro TTS](https://github.com/hexgrad/kokoro):
 
 1. Instala las dependencias:
    ```bash

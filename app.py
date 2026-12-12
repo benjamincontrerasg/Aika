@@ -40,6 +40,13 @@ logging.basicConfig(
 logger = logging.getLogger("aika")
 
 app = Flask(__name__)
+@app.after_request
+def enable_wasm_threads(response):
+    # ONNX Runtime's threaded WebAssembly binary requires cross-origin isolation.
+    response.headers.setdefault("Cross-Origin-Opener-Policy", "same-origin")
+    response.headers.setdefault("Cross-Origin-Embedder-Policy", "require-corp")
+    return response
+
 # NOTE: If FLASK_SECRET_KEY is not set in .env, a random key is generated on
 # every restart, which invalidates all existing browser sessions. This is fine
 # for local desktop use but should be set to a fixed value in production.
@@ -199,16 +206,6 @@ def _execute_open_app(args):
     }
 
 
-def _wait_for_file(filepath, min_size=100, timeout=0.2, interval=0.01):
-    """Comprueba existencia y tamaño del archivo con polling rápido en vez de sleep fijo."""
-    start = time.perf_counter()
-    while time.perf_counter() - start < timeout:
-        if os.path.exists(filepath) and os.path.getsize(filepath) >= min_size:
-            return True
-        time.sleep(interval)
-    return os.path.exists(filepath) and os.path.getsize(filepath) >= min_size
-
-
 def _split_text_for_tts(text, max_chars=220):
     """Agrupa frases cortas para reducir llamadas a TTS sin exceder el límite."""
     sentences = re.split(r"(?<=[.!?])\s+|\n+", text.strip())
@@ -236,101 +233,177 @@ def _split_text_for_tts(text, max_chars=220):
     return chunks or [text.strip()]
 
 
+def _synthesize_phrase(phrase, req_id, index):
+    """Generate one speech chunk and publish only its final WAV."""
+    tts_path = os.path.join(config.TEMP_DIR, f"{req_id}_{index}_tts.mp3")
+    rvc_input = os.path.join(config.TEMP_DIR, f"{req_id}_{index}_rvc_input.wav")
+    rvc_output = os.path.join(config.TEMP_DIR, f"{req_id}_{index}_rvc.wav")
+    audio_name = f"{req_id}_response_{index:03d}.wav"
+    audio_path = os.path.join(config.STATIC_DIR, audio_name)
+    ffmpeg_output = rvc_input if config.USE_RVC else audio_path
+    timings = {"tts": 0.0, "ffmpeg": 0.0, "rvc": 0.0}
+    try:
+        started = time.perf_counter()
+        if not tts.process(phrase, tts_path):
+            raise RuntimeError("Falló la generación de voz")
+        timings["tts"] = time.perf_counter() - started
+
+        started = time.perf_counter()
+        subprocess.run(
+            ["ffmpeg", "-y", "-i", tts_path,
+             *(["-ar", "16000", "-ac", "1"] if config.USE_RVC else []), ffmpeg_output],
+            check=True, capture_output=True, creationflags=CREATE_NO_WINDOW
+        )
+        timings["ffmpeg"] = time.perf_counter() - started
+
+        if config.USE_RVC:
+            started = time.perf_counter()
+            if not rvc_client.convert(rvc_input, rvc_output):
+                raise RuntimeError("RVC no pudo procesar el audio")
+            timings["rvc"] = time.perf_counter() - started
+            os.replace(rvc_output, audio_path)
+        return audio_name, timings
+    except Exception:
+        if os.path.exists(audio_path):
+            try:
+                os.remove(audio_path)
+            except OSError:
+                pass
+        raise
+    finally:
+        for path in (tts_path, rvc_input, rvc_output):
+            if os.path.exists(path):
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
+
+
 def _stream_llm_and_tts(text_input, sid):
-    """Entrega texto y WAV por frases mientras se sintetizan los fragmentos."""
+    """Streams Claude text deltas and speaks completed sentence chunks."""
+    published_audio = []
+    stream_completed = [False]
+
     @stream_with_context
     def generate():
         started = time.perf_counter()
         history = database.get_history(sid)
         t_llm_start = time.perf_counter()
+        req_id = uuid.uuid4().hex
+        response_parts = []
+        sentence_buffer = ""
+        speech_buffer = ""
+        audio_index = 0
+        first_sentence = True
+        tts_time = ffmpeg_time = rvc_time = 0.0
+
+        yield json.dumps({"type": "message_start", "user_text": text_input}, ensure_ascii=False) + "\n"
+
+        def render_phrase(phrase):
+            nonlocal audio_index, tts_time, ffmpeg_time, rvc_time
+            audio_name, timings = _synthesize_phrase(phrase, req_id, audio_index)
+            audio_index += 1
+            tts_time += timings["tts"]
+            ffmpeg_time += timings["ffmpeg"]
+            rvc_time += timings["rvc"]
+            audio_path = os.path.join(config.STATIC_DIR, audio_name)
+            published_audio.append(audio_path)
+            return {"type": "audio", "file": f"/static/{audio_name}"}
+
+        def complete_sentences(buffer):
+            sentences = []
+            while True:
+                match = re.search(r"(?<=[.!?])(?:\s+|$)|\n+", buffer)
+                if not match:
+                    break
+                sentence = buffer[:match.start()].strip()
+                buffer = buffer[match.end():]
+                if sentence:
+                    sentences.append(sentence)
+            return sentences, buffer
+
         try:
-            response_text = LLM(history).run_tool_loop(text_input, TOOL_EXECUTORS)
+            token_stream = LLM(history).stream_tool_loop(text_input, TOOL_EXECUTORS)
+            while True:
+                try:
+                    delta = next(token_stream)
+                except StopIteration as completed:
+                    final_text = completed.value or ""
+                    break
+                response_parts.append(delta)
+                sentence_buffer += delta
+                yield json.dumps({"type": "text_delta", "text": delta}, ensure_ascii=False) + "\n"
+                sentences, sentence_buffer = complete_sentences(sentence_buffer)
+                for sentence in sentences:
+                    speech_buffer = f"{speech_buffer} {sentence}".strip()
+                    if first_sentence or len(speech_buffer) >= 150:
+                        phrases = _split_text_for_tts(speech_buffer)
+                        speech_buffer = ""
+                        first_sentence = False
+                        for phrase in phrases:
+                            try:
+                                audio_event = render_phrase(phrase)
+                            except Exception as exc:
+                                logger.exception("No se pudo sintetizar un fragmento")
+                                yield json.dumps({"type": "error", "error": str(exc)}, ensure_ascii=False) + "\n"
+                                break
+                            yield json.dumps(audio_event, ensure_ascii=False) + "\n"
         except Exception:
             logger.exception("Error al procesar el LLM en modo streaming")
-            response_text = "Se me trabó el cerebro, repite lo que dijiste."
+            final_text = "".join(response_parts)
+            if not final_text:
+                final_text = "Se me trabó el cerebro, repite lo que dijiste."
+                response_parts.append(final_text)
+                sentence_buffer = final_text
+                yield json.dumps({"type": "text_delta", "text": final_text}, ensure_ascii=False) + "\n"
         t_llm = time.perf_counter() - t_llm_start
+        response_text = "".join(response_parts) or final_text or "..."
+
+        # SDKs normally expose every text delta. This fallback also handles a
+        # final response containing text but no text_stream deltas.
+        if not response_parts:
+            response_text = final_text or "..."
+            yield json.dumps({"type": "text_delta", "text": response_text}, ensure_ascii=False) + "\n"
+            sentence_buffer = response_text
+
+        if sentence_buffer.strip():
+            speech_buffer = f"{speech_buffer} {sentence_buffer.strip()}".strip()
+        if speech_buffer:
+            for phrase in _split_text_for_tts(speech_buffer):
+                try:
+                    yield json.dumps(render_phrase(phrase), ensure_ascii=False) + "\n"
+                except Exception as exc:
+                    logger.exception("No se pudo sintetizar el último fragmento")
+                    yield json.dumps({"type": "error", "error": str(exc)}, ensure_ascii=False) + "\n"
+                    break
 
         database.save_message(sid, "user", text_input)
         database.save_message(sid, "assistant", response_text)
-        yield json.dumps({
-            "type": "message", "text": response_text, "user_text": text_input
-        }, ensure_ascii=False) + "\n"
-
-        t_tts = 0.0
-        t_ffmpeg = 0.0
-        t_rvc = 0.0
-        req_id = uuid.uuid4().hex
-        generated_audio = []
-        stream_completed = False
-        try:
-            for index, phrase in enumerate(_split_text_for_tts(response_text)):
-                tts_path = os.path.join(config.TEMP_DIR, f"{req_id}_{index}_tts.mp3")
-                converted_path = os.path.join(config.TEMP_DIR, f"{req_id}_{index}_rvc.wav")
-                audio_name = f"{req_id}_response_{index:03d}.wav"
-                audio_path = os.path.join(config.STATIC_DIR, audio_name)
-                try:
-                    tts_started = time.perf_counter()
-                    if not tts.process(phrase, tts_path):
-                        yield json.dumps({"type": "error", "error": "Falló la generación de voz"}, ensure_ascii=False) + "\n"
-                        break
-                    t_tts += time.perf_counter() - tts_started
-
-                    ffmpeg_started = time.perf_counter()
-                    subprocess.run(
-                        ["ffmpeg", "-y", "-i", tts_path,
-                         *(["-ar", "16000", "-ac", "1"] if config.USE_RVC else []), audio_path],
-                        check=True, capture_output=True, creationflags=CREATE_NO_WINDOW
-                    )
-                    t_ffmpeg += time.perf_counter() - ffmpeg_started
-                    if config.USE_RVC:
-                        rvc_started = time.perf_counter()
-                        if not rvc_client.convert(audio_path, converted_path):
-                            yield json.dumps({"type": "error", "error": "RVC no pudo procesar el audio"}, ensure_ascii=False) + "\n"
-                            break
-                        t_rvc += time.perf_counter() - rvc_started
-                        os.replace(converted_path, audio_path)
-                    generated_audio.append(audio_path)
-                    yield json.dumps({"type": "audio", "file": f"/static/{audio_name}"}, ensure_ascii=False) + "\n"
-                except subprocess.CalledProcessError:
-                    logger.exception("ffmpeg falló al convertir una frase")
-                    yield json.dumps({"type": "error", "error": "ffmpeg falló al procesar el audio"}, ensure_ascii=False) + "\n"
-                    break
-                except Exception:
-                    logger.exception("Error generando una frase de voz")
-                    yield json.dumps({"type": "error", "error": "No se pudo preparar el audio"}, ensure_ascii=False) + "\n"
-                    break
-                finally:
-                    for path in (tts_path, converted_path):
-                        if os.path.exists(path):
-                            try:
-                                os.remove(path)
-                            except OSError:
-                                pass
-
-            timings = {
-                "llm": round(t_llm, 2),
-                "tts": round(t_tts, 2),
-                "ffmpeg": round(t_ffmpeg, 2),
-                "rvc": round(t_rvc, 2),
-                "total": round(time.perf_counter() - started, 2),
-            }
-            logger.info(
-                "Timings streaming: llm=%.2fs, tts=%.2fs, ffmpeg=%.2fs, rvc=%.2fs, total=%.2fs",
-                timings["llm"], timings["tts"], timings["ffmpeg"], timings["rvc"], timings["total"]
-            )
-            yield json.dumps({"type": "done", "timings": timings}, ensure_ascii=False) + "\n"
-            stream_completed = True
-        finally:
-            if not stream_completed:
-                for path in generated_audio:
-                    try:
-                        os.remove(path)
-                    except OSError:
-                        pass
+        timings = {
+            "llm": round(t_llm, 2),
+            "tts": round(tts_time, 2),
+            "ffmpeg": round(ffmpeg_time, 2),
+            "rvc": round(rvc_time, 2),
+            "total": round(time.perf_counter() - started, 2),
+        }
+        logger.info(
+            "Timings streaming: llm=%.2fs, tts=%.2fs, ffmpeg=%.2fs, rvc=%.2fs, total=%.2fs",
+            timings["llm"], timings["tts"], timings["ffmpeg"], timings["rvc"], timings["total"]
+        )
+        yield json.dumps({"type": "done", "timings": timings}, ensure_ascii=False) + "\n"
+        stream_completed[0] = True
 
     response = Response(generate(), mimetype="application/x-ndjson")
     response.headers["X-Accel-Buffering"] = "no"
     response.headers["Cache-Control"] = "no-cache"
+    def cleanup_interrupted_stream():
+        if not stream_completed[0]:
+            for path in published_audio:
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
+    response.call_on_close(cleanup_interrupted_stream)
     return response
 
 
@@ -339,9 +412,6 @@ def _process_llm_and_tts(text_input, sid):
     t_start = time.perf_counter()
     history = database.get_history(sid)
     req_id = uuid.uuid4().hex
-    input_wav = os.path.join(config.TEMP_DIR, f"{req_id}_input.wav")
-    output_wav = os.path.join(config.TEMP_DIR, f"{req_id}_rvc_output.wav")
-    tts_mp3 = os.path.join(config.TEMP_DIR, f"{req_id}_tts.mp3")
     static_response = os.path.join(config.STATIC_DIR, f"{req_id}_response.wav")
 
     # 1. LLM — generic tool loop: keeps calling the API while there are tool_use blocks.
@@ -383,58 +453,24 @@ def _process_llm_and_tts(text_input, sid):
             "timings": timings,
         })
 
-    # 2. Texto a voz (ElevenLabs)
+    # Keep the non-streaming JSON endpoint compatible, but share its audio
+    # pipeline with the NDJSON endpoint.
+    streamed_audio_path = None
     try:
-        t_tts_start = time.perf_counter()
-        if not tts.process(response_text, tts_mp3):
-            return jsonify({"error": "Falló la generación de voz (ElevenLabs)"}), 500
-
-        if not _wait_for_file(tts_mp3, min_size=100, timeout=0.2):
-            return jsonify({"error": "Audio base no generado"}), 500
-        t_tts = time.perf_counter() - t_tts_start
-
-        if not config.USE_RVC:
-            t_ffmpeg_start = time.perf_counter()
-            subprocess.run(
-                ["ffmpeg", "-y", "-i", tts_mp3, static_response],
-                check=True, capture_output=True, creationflags=CREATE_NO_WINDOW
-            )
-            t_ffmpeg = time.perf_counter() - t_ffmpeg_start
-            return _build_response()
-
-        # ffmpeg: convertir a WAV 16kHz mono para RVC
-        t_ffmpeg_start = time.perf_counter()
-        subprocess.run(
-            ["ffmpeg", "-y", "-i", tts_mp3, "-ar", "16000", "-ac", "1", input_wav],
-            check=True, capture_output=True, creationflags=CREATE_NO_WINDOW
-        )
-        t_ffmpeg = time.perf_counter() - t_ffmpeg_start
-
-        # RVC (Worker persistente con fallback automático a infer_cli.py)
-        t_rvc_start = time.perf_counter()
-        rvc_ok = rvc_client.convert(input_wav, output_wav)
-        t_rvc = time.perf_counter() - t_rvc_start
-
-        if rvc_ok and os.path.exists(output_wav):
-            os.replace(output_wav, static_response)
-            return _build_response()
-
-        logger.error("RVC no pudo procesar el audio (falló worker y fallback)")
-        return jsonify({"error": "RVC no pudo procesar el audio"}), 500
-
-    except subprocess.CalledProcessError as e:
-        logger.exception("Error ejecutando ffmpeg")
-        return jsonify({"error": f"ffmpeg falló: {e}"}), 500
+        audio_name, timings = _synthesize_phrase(response_text, req_id, 0)
+        streamed_audio_path = os.path.join(config.STATIC_DIR, audio_name)
+        t_tts, t_ffmpeg, t_rvc = timings["tts"], timings["ffmpeg"], timings["rvc"]
+        os.replace(streamed_audio_path, static_response)
+        return _build_response()
     except Exception as e:
-        logger.exception("Error crítico en el pipeline de audio")
+        logger.exception("Error preparando audio")
         return jsonify({"error": str(e)}), 500
     finally:
-        for f in (input_wav, output_wav, tts_mp3):
-            if os.path.exists(f):
-                try:
-                    os.remove(f)
-                except OSError:
-                    pass
+        if streamed_audio_path and os.path.exists(streamed_audio_path):
+            try:
+                os.remove(streamed_audio_path)
+            except OSError:
+                pass
 
 
 @app.route("/audio", methods=["POST"])

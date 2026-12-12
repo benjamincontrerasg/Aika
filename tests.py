@@ -243,6 +243,53 @@ class TestLLMToolLoop(unittest.TestCase):
         self.assertIsInstance(system, str)
         self.assertIn("Eres Aika", system)
 
+    @patch("llm.config")
+    @patch("llm.Anthropic")
+    def test_stream_tool_loop_yields_text_deltas(self, mock_anthropic_cls, mock_config):
+        mock_config.ANTHROPIC_API_KEY = "test-key"
+        mock_config.LLM_MODEL = "test-model"
+        client = MagicMock()
+        mock_anthropic_cls.return_value = client
+        stream = MagicMock()
+        stream.__enter__.return_value = stream
+        stream.text_stream = iter(["Hola", " po."])
+        stream.get_final_message.return_value = FakeResponse(
+            content=[FakeContentBlock(type="text", text="Hola po.")]
+        )
+        client.messages.stream.return_value = stream
+
+        from llm import LLM
+        deltas = list(LLM([]).stream_tool_loop("saluda", {}))
+        self.assertEqual(deltas, ["Hola", " po."])
+
+    @patch("llm.config")
+    @patch("llm.Anthropic")
+    def test_stream_tool_loop_executes_tools_before_final_text(self, mock_anthropic_cls, mock_config):
+        mock_config.ANTHROPIC_API_KEY = "test-key"
+        mock_config.LLM_MODEL = "test-model"
+        client = MagicMock()
+        mock_anthropic_cls.return_value = client
+        tool_stream = MagicMock()
+        tool_stream.__enter__.return_value = tool_stream
+        tool_stream.text_stream = iter([])
+        tool_stream.get_final_message.return_value = FakeResponse(
+            content=[FakeContentBlock(type="tool_use", name="lookup", input={"q": "x"})],
+            stop_reason="tool_use",
+        )
+        answer_stream = MagicMock()
+        answer_stream.__enter__.return_value = answer_stream
+        answer_stream.text_stream = iter(["Listo."])
+        answer_stream.get_final_message.return_value = FakeResponse(
+            content=[FakeContentBlock(type="text", text="Listo.")]
+        )
+        client.messages.stream.side_effect = [tool_stream, answer_stream]
+
+        executor = MagicMock(return_value={"result": "ok"})
+        from llm import LLM
+        self.assertEqual(list(LLM([]).stream_tool_loop("busca", {"lookup": executor})), ["Listo."])
+        executor.assert_called_once_with({"q": "x"})
+        self.assertEqual(client.messages.stream.call_count, 2)
+
 
 # =============================================================================
 # app.py — require_api_key tests
@@ -301,6 +348,160 @@ class TestRequireApiKey(unittest.TestCase):
                                   headers={"Content-Type": "application/json"},
                                   json={"text": "test"})
                 self.assertNotEqual(res.status_code, 401)
+
+
+# =============================================================================
+# app.py — TTS chunking and NDJSON audio stream
+# =============================================================================
+
+class TestAudioStreaming(unittest.TestCase):
+    def test_recorder_page_loads_vad_assets_from_local_paths(self):
+        from app import app
+        with app.test_client() as client:
+            response = client.get("/")
+            page = response.get_data(as_text=True)
+            self.assertEqual(response.status_code, 200)
+            self.assertIn("/static/vendor/ort.min.js", page)
+            self.assertIn("/static/vendor/bundle.min.js", page)
+            self.assertNotIn("cdn.jsdelivr.net", page)
+            self.assertEqual(response.headers.get("Cross-Origin-Embedder-Policy"), "require-corp")
+
+    def test_vad_assets_are_served_from_local_static_folder(self):
+        from app import app
+        with app.test_client() as client:
+            for asset in ("ort.min.js", "bundle.min.js", "silero_vad.onnx",
+                          "vad.worklet.bundle.min.js", "ort-wasm-simd-threaded.mjs",
+                          "ort-wasm-simd-threaded.wasm"):
+                response = client.get(f"/static/vendor/{asset}")
+                self.assertEqual(response.status_code, 200, asset)
+                response.close()
+
+    def test_short_sentences_are_grouped(self):
+        from app import _split_text_for_tts
+        self.assertEqual(_split_text_for_tts("Ya po. Bacán. ¿Cachai?"), ["Ya po. Bacán. ¿Cachai?"])
+
+    def test_chunks_respect_limit_and_preserve_words(self):
+        from app import _split_text_for_tts
+        text = "uno dos tres cuatro cinco seis siete ocho nueve diez " * 8
+        chunks = _split_text_for_tts(text, max_chars=32)
+        self.assertTrue(all(len(chunk) <= 32 for chunk in chunks))
+        self.assertEqual(" ".join(chunks).split(), text.split())
+
+    def _make_stream(self, temp_dir, rvc_result):
+        from app import app
+        import app as app_module
+
+        temp_path = os.path.join(temp_dir, "temp")
+        static_path = os.path.join(temp_dir, "static")
+        os.makedirs(temp_path)
+        os.makedirs(static_path)
+        patches = [
+            patch.object(app_module.config, "TEMP_DIR", temp_path),
+            patch.object(app_module.config, "STATIC_DIR", static_path),
+            patch.object(app_module.config, "USE_RVC", True),
+            patch.object(app_module.database, "get_history", return_value=[]),
+            patch.object(app_module.database, "save_message"),
+            patch.object(app_module, "LLM"),
+            patch.object(app_module.tts, "process"),
+            patch.object(app_module.subprocess, "run"),
+            patch.object(app_module.rvc_client, "convert", return_value=rvc_result),
+        ]
+        entered = [p.start() for p in patches]
+        self.addCleanup(lambda: [p.stop() for p in reversed(patches)])
+        llm_cls, tts_process, run, rvc_convert = entered[5], entered[6], entered[7], entered[8]
+        llm_cls.return_value.stream_tool_loop.return_value = iter(["Hola po."])
+        llm_cls.return_value.run_tool_loop.return_value = "Hola po."
+
+        def create_tts(_text, path):
+            with open(path, "wb") as audio:
+                audio.write(b"mp3")
+            return True
+
+        def run_ffmpeg(command, **_kwargs):
+            with open(command[-1], "wb") as audio:
+                audio.write(b"wav")
+
+        def convert_rvc(_source, destination):
+            if rvc_result:
+                with open(destination, "wb") as audio:
+                    audio.write(b"rvc-wav")
+            return rvc_result
+
+        tts_process.side_effect = create_tts
+        run.side_effect = run_ffmpeg
+        rvc_convert.side_effect = convert_rvc
+        return app, app_module, temp_path, static_path
+
+    def test_rvc_failure_keeps_intermediate_wav_out_of_static(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as root:
+            app, app_module, temp_path, static_path = self._make_stream(root, False)
+            with app.test_request_context("/"):
+                response = app_module._stream_llm_and_tts("hola", "test-session")
+                events = [json.loads(line) for line in response.response]
+                response.close()
+            self.assertIn("error", [event["type"] for event in events])
+            self.assertEqual(os.listdir(static_path), [])
+            self.assertEqual(os.listdir(temp_path), [])
+
+    def test_rvc_stream_emits_final_audio_and_cleans_intermediates(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as root:
+            app, app_module, temp_path, static_path = self._make_stream(root, True)
+            with app.test_request_context("/"):
+                response = app_module._stream_llm_and_tts("hola", "test-session")
+                events = [json.loads(line) for line in response.response]
+                response.close()
+            self.assertIn("audio", [event["type"] for event in events])
+            self.assertEqual(len(os.listdir(static_path)), 1)
+            self.assertEqual(os.listdir(temp_path), [])
+
+    def test_legacy_json_pipeline_shares_rvc_audio_helper(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as root:
+            app, app_module, temp_path, static_path = self._make_stream(root, True)
+            with app.test_request_context("/"):
+                response = app_module._process_llm_and_tts("hola", "test-session")
+                data = response.get_json()
+            self.assertEqual(data["result"], "ok")
+            self.assertTrue(os.path.isfile(os.path.join(static_path, os.path.basename(data["file"]))))
+            self.assertEqual(os.listdir(temp_path), [])
+
+    def test_closing_stream_removes_published_audio_files(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as root:
+            app, app_module, _temp_path, static_path = self._make_stream(root, True)
+            with app.test_request_context("/"):
+                response = app_module._stream_llm_and_tts("hola", "test-session")
+                chunks = iter(response.response)
+                next(chunks)  # message_start
+                next(chunks)  # first text delta
+                next(chunks)  # second text delta
+                next(chunks)  # first audio event publishes the WAV
+                response.close()
+            self.assertEqual(os.listdir(static_path), [])
+
+    def test_first_audio_is_emitted_before_llm_finishes(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as root:
+            app, app_module, _temp_path, _static_path = self._make_stream(root, True)
+            llm_progress = []
+
+            def deltas():
+                yield "Primera frase."
+                llm_progress.append("segunda frase solicitada")
+                yield " Segunda frase."
+
+            app_module.LLM.return_value.stream_tool_loop.return_value = deltas()
+            with app.test_request_context("/"):
+                response = app_module._stream_llm_and_tts("hola", "test-session")
+                chunks = iter(response.response)
+                next(chunks)  # message_start
+                next(chunks)  # first text delta
+                audio_event = json.loads(next(chunks))
+                response.close()
+            self.assertEqual(audio_event["type"], "audio")
+            self.assertEqual(llm_progress, [])
 
 # =============================================================================
 # tts.py — Kokoro TTS tests

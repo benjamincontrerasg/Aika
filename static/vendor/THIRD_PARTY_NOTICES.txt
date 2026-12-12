@@ -1,0 +1,10 @@
+Frontend assets bundled locally for offline VAD support:
+
+- onnxruntime-web 1.31.1 — MIT License
+  https://github.com/microsoft/onnxruntime
+- @ricky0123/vad-web 0.0.7 — ISC License
+  https://github.com/ricky0123/vad
+
+Included files: ort.min.js, ort-wasm-simd-threaded.mjs,
+ort-wasm-simd-threaded.wasm, bundle.min.js,
+vad.worklet.bundle.min.js, and silero_vad.onnx.

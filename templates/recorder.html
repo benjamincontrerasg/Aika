@@ -6,9 +6,9 @@
     <title>Aika — Tu asistente con actitud</title>
     <meta name="description" content="Aika: asistente de voz. Habla o escribe, y Aika te responde con actitud.">
     <link rel="icon" type="image/png" href="/static/logo.png">
-    <!-- VAD Dependencies -->
-    <script src="https://cdn.jsdelivr.net/npm/onnxruntime-web@1.31.1/dist/ort.min.js"></script>
-    <script src="https://cdn.jsdelivr.net/npm/@ricky0123/vad-web@0.0.7/dist/bundle.min.js"></script>
+    <!-- VAD and ONNX Runtime assets are bundled locally for offline use. -->
+    <script src="/static/vendor/ort.min.js"></script>
+    <script src="/static/vendor/bundle.min.js"></script>
     {% if api_key %}
     <meta name="api-key" content="{{ api_key }}">
     {% endif %}
@@ -831,6 +831,7 @@
 
             chatWindow.appendChild(div);
             scrollToBottom();
+            return div;
         }
 
         function showWelcome() {
@@ -1080,14 +1081,25 @@
             const reader = response.body.getReader();
             const decoder = new TextDecoder();
             let pending = '';
+            let assistantContent = null;
 
             function handleEvent(line) {
                 if (!line.trim()) return;
                 const event = JSON.parse(line);
-                if (event.type === 'message') {
+                if (event.type === 'message_start') {
                     showThinking(false);
                     if (includeUserText && event.user_text) addMessageToChat('user', event.user_text);
-                    addMessageToChat('assistant', event.text);
+                    assistantContent = addMessageToChat('assistant', '').querySelector('.msg-content');
+                } else if (event.type === 'text_delta') {
+                    if (!assistantContent) {
+                        assistantContent = addMessageToChat('assistant', '').querySelector('.msg-content');
+                    }
+                    assistantContent.textContent += event.text;
+                    scrollToBottom();
+                } else if (event.type === 'message') {
+                    showThinking(false);
+                    if (includeUserText && event.user_text) addMessageToChat('user', event.user_text);
+                    assistantContent = addMessageToChat('assistant', event.text).querySelector('.msg-content');
                 } else if (event.type === 'audio') {
                     enqueueBotAudio(event.file, generation);
                 } else if (event.type === 'error') {
