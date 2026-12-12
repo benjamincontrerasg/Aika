@@ -5,10 +5,10 @@ from anthropic import Anthropic
 
 import config
 
-logger = logging.getLogger("icata-bot.llm")
+logger = logging.getLogger("aika.llm")
 
 SYSTEM_PROMPT = (
-    "Eres Icata, ruda, malhablada y hablas con jerga chilena (weón, po, cachai, bacán, etc). "
+    "Eres Aika, ruda, malhablada y hablas con jerga chilena (weón, po, cachai, bacán, etc). "
     "Tus respuestas van a ser leídas en voz alta por un sistema de audio, así que DEBES responder de forma "
     "muy coloquial y fluida. NO uses emojis, NO uses asteriscos para acciones (como *suspira*), "
     "ni formatos de lista. Escribe exactamente como hablarías en la vida real."
@@ -53,24 +53,12 @@ class LLM:
                     "properties": {
                         "app_name": {
                             "type": "string",
-                            "enum": ["brave", "terraria", "roblox", "vscode", "steam"],
+                            "enum": ["brave", "terraria", "tmodloader", "roblox", "vscode", "steam"],
                         }
                     },
                     "required": ["app_name"],
                 },
             },
-        ]
-
-    def _get_system_with_cache(self):
-        """Returns the system prompt wrapped for Anthropic prompt caching.
-        The system prompt is static across all turns, so caching it avoids
-        re-processing on every request — reducing cost and latency."""
-        return [
-            {
-                "type": "text",
-                "text": SYSTEM_PROMPT,
-                "cache_control": {"type": "ephemeral"},
-            }
         ]
 
     def run_tool_loop(self, user_text, tool_executors, max_iterations=MAX_TOOL_ITERATIONS):
@@ -87,7 +75,7 @@ class LLM:
             The final text response from the model.
         """
         messages = self.conversation_history + [{"role": "user", "content": user_text}]
-        system = self._get_system_with_cache()
+        system = SYSTEM_PROMPT
 
         for iteration in range(max_iterations):
             response = self.client.messages.create(

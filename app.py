@@ -1,15 +1,17 @@
 import glob
 import hmac
+import json
 import logging
 import logging.handlers
 import os
+import re
 import subprocess
 import threading
 import time
 import uuid
 from functools import wraps
 
-from flask import Flask, jsonify, render_template, request, session
+from flask import Flask, Response, jsonify, render_template, request, session, stream_with_context
 from flask_limiter import Limiter
 from flask_limiter.util import get_remote_address
 
@@ -35,7 +37,7 @@ logging.basicConfig(
     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
     handlers=[logging.StreamHandler(), file_handler]
 )
-logger = logging.getLogger("icata-bot")
+logger = logging.getLogger("aika")
 
 config.validate()
 
@@ -149,7 +151,7 @@ def _cleanup_old_audio():
 
     cutoff = now - config.AUDIO_CLEANUP_MAX_AGE
     count = 0
-    for wav in glob.glob(os.path.join(config.STATIC_DIR, "*_response.wav")):
+    for wav in glob.glob(os.path.join(config.STATIC_DIR, "*_response*.wav")):
         try:
             if os.path.getmtime(wav) < cutoff:
                 os.remove(wav)
@@ -207,6 +209,107 @@ def _wait_for_file(filepath, min_size=100, timeout=0.2, interval=0.01):
             return True
         time.sleep(interval)
     return os.path.exists(filepath) and os.path.getsize(filepath) >= min_size
+
+
+def _split_text_for_tts(text, max_chars=220):
+    """Divide la respuesta en fragmentos cortos respetando frases y palabras."""
+    sentences = re.split(r"(?<=[.!?])\s+|\n+", text.strip())
+    chunks = []
+    current = ""
+
+    for sentence in sentences:
+        for word in sentence.split():
+            if current and len(current) + len(word) + 1 > max_chars:
+                chunks.append(current)
+                current = ""
+            while len(word) > max_chars:
+                if current:
+                    chunks.append(current)
+                    current = ""
+                chunks.append(word[:max_chars])
+                word = word[max_chars:]
+            current = f"{current} {word}".strip()
+        if current and sentence.endswith((".", "!", "?")):
+            chunks.append(current)
+            current = ""
+
+    if current:
+        chunks.append(current)
+    return chunks or [text.strip()]
+
+
+def _stream_llm_and_tts(text_input, sid):
+    """Entrega texto y WAV por frases mientras se sintetizan los fragmentos."""
+    @stream_with_context
+    def generate():
+        started = time.perf_counter()
+        history = database.get_history(sid)
+        t_llm_start = time.perf_counter()
+        try:
+            response_text = LLM(history).run_tool_loop(text_input, TOOL_EXECUTORS)
+        except Exception:
+            logger.exception("Error al procesar el LLM en modo streaming")
+            response_text = "Se me trabó el cerebro, repite lo que dijiste."
+        t_llm = time.perf_counter() - t_llm_start
+
+        database.save_message(sid, "user", text_input)
+        database.save_message(sid, "assistant", response_text)
+        yield json.dumps({
+            "type": "message", "text": response_text, "user_text": text_input
+        }, ensure_ascii=False) + "\n"
+
+        t_tts = 0.0
+        t_ffmpeg = 0.0
+        req_id = uuid.uuid4().hex
+        for index, phrase in enumerate(_split_text_for_tts(response_text)):
+            tts_path = os.path.join(config.TEMP_DIR, f"{req_id}_{index}_tts.mp3")
+            audio_name = f"{req_id}_response_{index:03d}.wav"
+            audio_path = os.path.join(config.STATIC_DIR, audio_name)
+            try:
+                tts_started = time.perf_counter()
+                if not tts.process(phrase, tts_path):
+                    yield json.dumps({"type": "error", "error": "Falló la generación de voz"}, ensure_ascii=False) + "\n"
+                    break
+                t_tts += time.perf_counter() - tts_started
+
+                ffmpeg_started = time.perf_counter()
+                subprocess.run(
+                    ["ffmpeg", "-y", "-i", tts_path, audio_path],
+                    check=True, capture_output=True, creationflags=CREATE_NO_WINDOW
+                )
+                t_ffmpeg += time.perf_counter() - ffmpeg_started
+                yield json.dumps({"type": "audio", "file": f"/static/{audio_name}"}, ensure_ascii=False) + "\n"
+            except subprocess.CalledProcessError:
+                logger.exception("ffmpeg falló al convertir una frase")
+                yield json.dumps({"type": "error", "error": "ffmpeg falló al procesar el audio"}, ensure_ascii=False) + "\n"
+                break
+            except Exception:
+                logger.exception("Error generando una frase de voz")
+                yield json.dumps({"type": "error", "error": "No se pudo preparar el audio"}, ensure_ascii=False) + "\n"
+                break
+            finally:
+                if os.path.exists(tts_path):
+                    try:
+                        os.remove(tts_path)
+                    except OSError:
+                        pass
+
+        timings = {
+            "llm": round(t_llm, 2),
+            "tts": round(t_tts, 2),
+            "ffmpeg": round(t_ffmpeg, 2),
+            "total": round(time.perf_counter() - started, 2),
+        }
+        logger.info(
+            "Timings streaming: llm=%.2fs, tts=%.2fs, ffmpeg=%.2fs, total=%.2fs",
+            timings["llm"], timings["tts"], timings["ffmpeg"], timings["total"]
+        )
+        yield json.dumps({"type": "done", "timings": timings}, ensure_ascii=False) + "\n"
+
+    response = Response(generate(), mimetype="application/x-ndjson")
+    response.headers["X-Accel-Buffering"] = "no"
+    response.headers["Cache-Control"] = "no-cache"
+    return response
 
 
 def _process_llm_and_tts(text_input, sid):
@@ -334,6 +437,8 @@ def audio():
     if not text_input:
         return jsonify({"error": "No se pudo transcribir el audio"}), 400
 
+    if request.args.get("stream") == "1" and not config.USE_RVC:
+        return _stream_llm_and_tts(text_input, sid)
     return _process_llm_and_tts(text_input, sid)
 
 
@@ -347,6 +452,8 @@ def text():
         return jsonify({"error": "No se recibió texto"}), 400
 
     sid = get_sid()
+    if request.args.get("stream") == "1" and not config.USE_RVC:
+        return _stream_llm_and_tts(text_input, sid)
     return _process_llm_and_tts(text_input, sid)
 
 

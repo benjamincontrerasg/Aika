@@ -1,4 +1,4 @@
-# Icata-Bot (AV-RVC)
+# Aika (AV-RVC)
 
 Asistente de voz con actitud: graba tu voz en el navegador → transcribe con Groq Whisper →
 responde con Anthropic Claude (con function calling para clima y abrir apps) →
@@ -16,7 +16,7 @@ source venv/bin/activate
 pip install -r requirements.txt
 ```
 
-Necesitas también [ffmpeg](https://ffmpeg.org/download.html) instalado y disponible en el PATH.
+Aika requiere Python 3.10 o superior y [ffmpeg](https://ffmpeg.org/download.html) instalado y disponible en el PATH.
 
 ## Configuración
 
@@ -37,14 +37,13 @@ de `.env.example` están comentadas.
 - **Rate Limiting**: `RATE_LIMIT` controla cuántos requests por IP se permiten en
   `/audio` y `/text` (default: `10/minute`). Configurable con formato de `flask-limiter`.
 
-### Modelos y Versiones
+### Modelos y versiones
 
-- **LLM_MODEL**: Por defecto apunta a un snapshot fijo (ej. `claude-sonnet-4-20250514`). Estos snapshots quedan obsoletos con el tiempo. Si quieres estar siempre en el modelo más nuevo de Claude u otro proveedor, te recomendamos revisar y actualizar periódicamente esta variable en tu archivo `.env`.
+- **LLM_MODEL**: El valor predeterminado es `claude-sonnet-5`, un ID de modelo válido de Anthropic. Puedes cambiarlo en `.env`; revisa la documentación de Anthropic al actualizarlo.
 
-### TTS con Kokoro (local, sin internet)
+### TTS con Kokoro (voz local)
 
-Por defecto Aika usa ElevenLabs (requiere API key). Si prefieres una alternativa
-**100% local y sin costo**, puedes usar [Kokoro TTS](https://github.com/hexgrad/kokoro):
+Por defecto Aika usa ElevenLabs (requiere API key). Kokoro genera la voz localmente y evita enviar el texto a ElevenLabs. Aika todavía necesita internet para Groq y Anthropic. La escucha continua también carga ONNX Runtime desde jsDelivr con una versión fija, así que esa función requiere conexión. Puedes usar [Kokoro TTS](https://github.com/hexgrad/kokoro):
 
 1. Instala las dependencias:
    ```bash
@@ -81,7 +80,7 @@ Por defecto `USE_RVC=false`: el asistente responde directo con la voz de
 ElevenLabs, sin pasar por RVC. Esto funciona en cualquier sistema operativo
 sin instalar nada extra.
 
-Si quieres el efecto de voz de Icata con RVC:
+Si quieres el efecto de voz de Aika con RVC:
 
 1. Instala [RVC WebUI](https://github.com/RVC-Project/Retrieval-based-Voice-Conversion-WebUI)
    (solo probado en Windows).
@@ -106,24 +105,20 @@ Abre `http://127.0.0.1:5000`. Puedes:
 - 🎙️ Grabación de voz con visualizador de audio en tiempo real
 - 💬 Chat con historial persistente (SQLite) por sesión de navegador
 - 🌤️ Consulta de clima (con WeatherAPI)
-- 💻 Abrir apps del escritorio (Steam, Brave, VSCode, etc.)
+- 💻 Abrir apps del escritorio (Steam, Terraria, tModLoader, Brave, VSCode, etc.)
 - 🔒 Autenticación por API Key y rate limiting configurables
-- 🎨 Interfaz con identidad visual de Icata (minimal dark con actitud)
+- 🎨 Interfaz con identidad visual de Aika (minimal dark con actitud)
 - ♿ Accesibilidad: aria-labels, modo toggle, atajo de teclado
 - 🧹 Auto-limpieza de archivos de audio temporales
 
-## Compartir el Proyecto
+## Compartir el proyecto
 
-Si deseas comprimir y compartir este proyecto con otra persona, **evita crear un archivo ZIP manualmente**. El proyecto incluye la base de datos `chat_history.db` (que puede contener información privada) y carpetas pesadas como `venv/` y `build/` que ocuparán mucho espacio.
+No comprimas manualmente la carpeta de trabajo: puede incluir `.env` con claves, `chat_history.db` con conversaciones, `dist/` con otra copia de `.env`, o archivos de compilación pesados.
 
-Usa el script `export_source.bat` que viene incluido, o ejecuta en tu terminal:
-```bash
-git archive -o Aika_source.zip HEAD
-```
-Esto creará un `.zip` limpio y ligero solo con el código fuente necesario, respetando las exclusiones del `.gitignore`.
+Usa `export_source.bat` para crear `Aika_source.zip` desde los archivos confirmados en Git. El exportador comprueba que no haya secretos ni artefactos sensibles rastreados antes de crear el archivo. El `.env`, la base de datos, `build/`, `dist/`, `venv/`, los logs y los WAV temporales deben permanecer fuera del ZIP.
 
-## Ideas para seguir mejorando
+## Rendimiento y desarrollo
 
-- Server-Sent Events para feedback de progreso granular (transcribiendo → pensando → generando voz).
-- Dockerizar el servicio para que el setup no dependa tanto del sistema operativo.
-- Tests automatizados para `weather.py` y `pc_command.py`.
+Con `USE_RVC=false`, `/audio` y `/text` envían el texto cuando termina el LLM y luego transmiten el audio por frases; el navegador empieza a reproducir cada WAV mientras Aika genera los siguientes. Con RVC activo se conserva el procesamiento de la respuesta completa para mantener el contexto de conversión.
+
+La suite de regresión existente está en `tests.py`.

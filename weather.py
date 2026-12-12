@@ -4,7 +4,7 @@ import requests
 
 import config
 
-logger = logging.getLogger("icata-bot.weather")
+logger = logging.getLogger("aika.weather")
 
 
 class Weather:
@@ -19,7 +19,7 @@ class Weather:
 
         try:
             res = requests.get(
-                "http://api.weatherapi.com/v1/current.json",
+                "https://api.weatherapi.com/v1/current.json",
                 params={"key": self.key, "q": city},
                 timeout=5,
             )

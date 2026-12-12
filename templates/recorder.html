@@ -10,7 +10,7 @@
     <link href="https://fonts.googleapis.com/css2?family=Baloo+2:wght@800&family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@500;700&display=swap" rel="stylesheet">
     <link rel="icon" type="image/png" href="/static/logo.png">
     <!-- VAD Dependencies -->
-    <script src="https://cdn.jsdelivr.net/npm/onnxruntime-web/dist/ort.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/onnxruntime-web@1.31.1/dist/ort.min.js"></script>
     <script src="https://cdn.jsdelivr.net/npm/@ricky0123/vad-web@0.0.7/dist/bundle.min.js"></script>
     {% if api_key %}
     <meta name="api-key" content="{{ api_key }}">
@@ -275,7 +275,7 @@
         }
 
         /* Aika tag — improved visibility */
-        .msg-assistant .icata-tag {
+        .msg-assistant .aika-tag {
             display: block;
             font-family: var(--font-tech);
             font-size: 0.7rem;
@@ -698,7 +698,7 @@
         </div>
 
         <!-- Thinking indicator -->
-        <div class="thinking-dots" id="thinkingDots" aria-live="polite" aria-label="Icata está pensando">
+        <div class="thinking-dots" id="thinkingDots" aria-live="polite" aria-label="Aika está pensando">
             <span></span><span></span><span></span>
         </div>
 
@@ -721,7 +721,7 @@
                         <rect x="6" y="6" width="12" height="12" rx="2"/>
                     </svg>
                 </button>
-                <label for="textInput" class="visually-hidden" style="position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0,0,0,0);">Mensaje para Icata</label>
+                <label for="textInput" class="visually-hidden" style="position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0,0,0,0);">Mensaje para Aika</label>
                 <input type="text" id="textInput" placeholder="Tírame algo, weón..." autocomplete="off">
                 <button id="sendTextBtn" class="btn-send">Enviar</button>
             </div>
@@ -764,6 +764,8 @@
         let isProcessing = false;
         let isRecording = false; // For manual push-to-talk
         let currentAudio = null;
+        let audioQueue = [];
+        let audioPlaybackGeneration = 0;
         
         // VAD State
         let isVadActive = false;
@@ -821,7 +823,7 @@
             } else {
                 div.classList.add('msg-assistant');
                 const tag = document.createElement('span');
-                tag.classList.add('icata-tag');
+                tag.classList.add('aika-tag');
                 tag.textContent = 'AIKA';
                 const content = document.createElement('span');
                 content.classList.add('msg-content');
@@ -983,20 +985,21 @@
                 const headers = {};
                 if (API_KEY) headers['X-API-Key'] = API_KEY;
 
-                const response = await fetch('/audio', {
+                const response = await fetch('/audio?stream=1', {
                     method: 'POST',
                     body: formData,
                     headers
                 });
+                if (response.headers.get('content-type')?.includes('application/x-ndjson')) {
+                    await consumeAudioStream(response, true);
+                    return;
+                }
                 const data = await response.json();
 
                 showThinking(false);
 
                 if (data.result === 'ok') {
-                    // Show user's transcribed text as a bubble
-                    if (data.user_text) {
-                        addMessageToChat('user', data.user_text);
-                    }
+                    if (data.user_text) addMessageToChat('user', data.user_text);
                     addMessageToChat('assistant', data.text);
                     playBotAudio(data.file);
                 } else {
@@ -1038,11 +1041,15 @@
             stopCurrentAudio();
 
             try {
-                const response = await fetch('/text', {
+                const response = await fetch('/text?stream=1', {
                     method: 'POST',
                     headers: getHeaders({ 'Content-Type': 'application/json' }),
                     body: JSON.stringify({ text }),
                 });
+                if (response.headers.get('content-type')?.includes('application/x-ndjson')) {
+                    await consumeAudioStream(response, false);
+                    return;
+                }
                 const data = await response.json();
 
                 showThinking(false);
@@ -1070,34 +1077,96 @@
         // ============================
         // Audio Playback
         // ============================
-        function playBotAudio(fileUrl) {
+        async function consumeAudioStream(response, includeUserText) {
             stopCurrentAudio();
-            currentAudio = new Audio(fileUrl + '?v=' + Date.now());
-            currentAudio.play();
+            const generation = audioPlaybackGeneration;
+            const reader = response.body.getReader();
+            const decoder = new TextDecoder();
+            let pending = '';
+
+            function handleEvent(line) {
+                if (!line.trim()) return;
+                const event = JSON.parse(line);
+                if (event.type === 'message') {
+                    showThinking(false);
+                    if (includeUserText && event.user_text) addMessageToChat('user', event.user_text);
+                    addMessageToChat('assistant', event.text);
+                } else if (event.type === 'audio') {
+                    enqueueBotAudio(event.file, generation);
+                } else if (event.type === 'error') {
+                    addMessageToChat('error', event.error || 'No se pudo generar el audio');
+                    setStatus('Ya po, manda algo');
+                }
+            }
+
+            while (true) {
+                const { value, done } = await reader.read();
+                pending += decoder.decode(value || new Uint8Array(), { stream: !done });
+                const lines = pending.split('\n');
+                pending = lines.pop() || '';
+                lines.forEach(handleEvent);
+                if (done) break;
+            }
+            if (pending.trim()) handleEvent(pending);
+            showThinking(false);
+        }
+
+        function enqueueBotAudio(fileUrl, generation = audioPlaybackGeneration) {
+            if (generation !== audioPlaybackGeneration) return;
+            audioQueue.push({ fileUrl, generation });
+            audioControlsEl.classList.add('active');
+            playNextBotAudio();
+        }
+
+        function playNextBotAudio() {
+            if (currentAudio) return;
+            const next = audioQueue.shift();
+            if (!next) {
+                audioControlsEl.classList.remove('active');
+                setStatus('Ya po, manda algo');
+                return;
+            }
+            if (next.generation !== audioPlaybackGeneration) {
+                playNextBotAudio();
+                return;
+            }
+
+            const audio = new Audio(next.fileUrl + '?v=' + Date.now());
+            currentAudio = audio;
             setStatus('Escúchame bien...', true);
             audioControlsEl.classList.add('active');
-
-            currentAudio.onended = () => {
-                setStatus('Ya po, manda algo');
-                audioControlsEl.classList.remove('active');
+            audio.onended = () => {
+                if (currentAudio !== audio) return;
                 currentAudio = null;
+                playNextBotAudio();
             };
-
-            currentAudio.onerror = () => {
-                setStatus('Ya po, manda algo');
-                audioControlsEl.classList.remove('active');
+            audio.onerror = () => {
+                if (currentAudio !== audio) return;
                 currentAudio = null;
+                playNextBotAudio();
             };
+            audio.play().catch(() => {
+                if (currentAudio !== audio) return;
+                currentAudio = null;
+                playNextBotAudio();
+            });
+        }
+
+        function playBotAudio(fileUrl) {
+            stopCurrentAudio();
+            enqueueBotAudio(fileUrl, audioPlaybackGeneration);
         }
 
         function stopCurrentAudio() {
+            audioPlaybackGeneration++;
+            audioQueue = [];
             if (currentAudio) {
                 currentAudio.pause();
                 currentAudio.currentTime = 0;
                 currentAudio = null;
-                audioControlsEl.classList.remove('active');
-                setStatus('Ya po, manda algo');
             }
+            audioControlsEl.classList.remove('active');
+            setStatus('Ya po, manda algo');
         }
 
         stopAudioBtn.addEventListener('click', stopCurrentAudio);
@@ -1219,11 +1288,15 @@
                 const headers = {};
                 if (API_KEY) headers['X-API-Key'] = API_KEY;
 
-                const response = await fetch('/audio', {
+                const response = await fetch('/audio?stream=1', {
                     method: 'POST',
                     body: formData,
                     headers
                 });
+                if (response.headers.get('content-type')?.includes('application/x-ndjson')) {
+                    await consumeAudioStream(response, true);
+                    return;
+                }
                 const data = await response.json();
 
                 showThinking(false);

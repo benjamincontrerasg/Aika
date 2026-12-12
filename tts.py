@@ -5,7 +5,7 @@ import requests
 
 import config
 
-logger = logging.getLogger("icata-bot.tts")
+logger = logging.getLogger("aika.tts")
 
 # ---------------------------------------------------------------------------
 # Kokoro singleton — se crea una sola vez con un lock para thread-safety.

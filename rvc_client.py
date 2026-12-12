@@ -15,7 +15,7 @@ import threading
 
 import config
 
-logger = logging.getLogger("icata-bot.rvc")
+logger = logging.getLogger("aika.rvc")
 
 CREATE_NO_WINDOW = 0x08000000 if sys.platform == "win32" else 0
 

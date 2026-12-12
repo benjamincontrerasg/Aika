@@ -6,7 +6,7 @@ from openai import OpenAI
 
 import config
 
-logger = logging.getLogger("icata-bot.transcriber")
+logger = logging.getLogger("aika.transcriber")
 
 
 class Transcriber:

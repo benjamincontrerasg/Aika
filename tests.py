@@ -211,8 +211,8 @@ class TestLLMToolLoop(unittest.TestCase):
 
     @patch("llm.config")
     @patch("llm.Anthropic")
-    def test_prompt_caching_headers(self, mock_anthropic_cls, mock_config):
-        """The system prompt should include cache_control for Anthropic prompt caching."""
+    def test_system_prompt_is_plain_text(self, mock_anthropic_cls, mock_config):
+        """A short system prompt is sent as plain text without ineffective caching."""
         mock_config.ANTHROPIC_API_KEY = "test-key"
         mock_config.LLM_MODEL = "test-model"
 
@@ -228,8 +228,8 @@ class TestLLMToolLoop(unittest.TestCase):
 
         call_kwargs = mock_client.messages.create.call_args
         system = call_kwargs.kwargs.get("system") or call_kwargs[1].get("system")
-        self.assertIsInstance(system, list)
-        self.assertEqual(system[0]["cache_control"]["type"], "ephemeral")
+        self.assertIsInstance(system, str)
+        self.assertIn("Eres Aika", system)
 
 
 # =============================================================================
