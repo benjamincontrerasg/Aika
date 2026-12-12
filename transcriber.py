@@ -11,10 +11,15 @@ logger = logging.getLogger("aika.transcriber")
 
 class Transcriber:
     def __init__(self):
-        self.client = OpenAI(
-            api_key=config.GROQ_API_KEY,
-            base_url="https://api.groq.com/openai/v1",
-        )
+        self.client = None
+
+    def _get_client(self):
+        if self.client is None:
+            self.client = OpenAI(
+                api_key=config.GROQ_API_KEY,
+                base_url="https://api.groq.com/openai/v1",
+            )
+        return self.client
 
     def transcribe(self, audio_file):
         # Nombre único por llamada: antes era "temp_audio.wav" fijo, lo que
@@ -24,7 +29,7 @@ class Transcriber:
             audio_file.save(audio_path)
 
             with open(audio_path, "rb") as file:
-                transcription = self.client.audio.transcriptions.create(
+                transcription = self._get_client().audio.transcriptions.create(
                     file=(audio_path, file.read()),
                     model=config.WHISPER_MODEL,
                     response_format="text",

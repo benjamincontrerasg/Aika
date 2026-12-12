@@ -18,6 +18,13 @@ from dataclasses import dataclass
 # Ensure the project root is on the path
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
+# Tests must never inherit real credentials from a developer's .env or shell.
+os.environ.update({
+    "ANTHROPIC_API_KEY": "test-anthropic-key",
+    "GROQ_API_KEY": "test-groq-key",
+    "ELEVENLABS_API_KEY": "test-elevenlabs-key",
+})
+
 
 # =============================================================================
 # pc_command.py — allowlist tests (security-critical)
@@ -29,6 +36,11 @@ class TestPcCommand(unittest.TestCase):
 
     def setUp(self):
         from pc_command import PcCommand
+        # Popen is mocked below; force the predictable Windows command shape so
+        # the tests do not depend on installed launchers on the host OS.
+        self.platform_patcher = patch("pc_command.sys.platform", "win32")
+        self.platform_patcher.start()
+        self.addCleanup(self.platform_patcher.stop)
         self.pc = PcCommand()
 
     def test_allowed_apps_exist(self):
@@ -250,14 +262,13 @@ class TestRequireApiKey(unittest.TestCase):
     def test_valid_key_passes(self):
         """A correct API key should allow access."""
         from app import app
-        with app.test_client() as client:
-            res = client.post("/text",
-                              headers={"X-API-Key": "test-secret-key",
-                                       "Content-Type": "application/json"},
-                              json={"text": "test"})
-            # Should NOT be 401 (might be 500 due to missing external services,
-            # but the auth layer should pass)
-            self.assertNotEqual(res.status_code, 401)
+        with patch("app._process_llm_and_tts", return_value=("ok", 200)):
+            with app.test_client() as client:
+                res = client.post("/text",
+                                  headers={"X-API-Key": "test-secret-key",
+                                           "Content-Type": "application/json"},
+                                  json={"text": "test"})
+                self.assertNotEqual(res.status_code, 401)
 
     @patch("config.API_KEY", "test-secret-key")
     def test_wrong_key_rejected(self):
@@ -284,12 +295,12 @@ class TestRequireApiKey(unittest.TestCase):
     def test_empty_config_disables_auth(self):
         """When API_KEY is empty, auth should be disabled."""
         from app import app
-        with app.test_client() as client:
-            res = client.post("/text",
-                              headers={"Content-Type": "application/json"},
-                              json={"text": "test"})
-            # Should NOT be 401
-            self.assertNotEqual(res.status_code, 401)
+        with patch("app._process_llm_and_tts", return_value=("ok", 200)):
+            with app.test_client() as client:
+                res = client.post("/text",
+                                  headers={"Content-Type": "application/json"},
+                                  json={"text": "test"})
+                self.assertNotEqual(res.status_code, 401)
 
 # =============================================================================
 # tts.py — Kokoro TTS tests
