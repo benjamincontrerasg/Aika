@@ -599,5 +599,149 @@ class TestTTSKokoro(unittest.TestCase):
                     os.remove(tmp_path)
 
 
+# =============================================================================
+# app.py — streaming: caminos de error y sin RVC (complementa TestAudioStreaming)
+# =============================================================================
+
+class TestStreamErrorPaths(unittest.TestCase):
+    """Casos que TestAudioStreaming no cubre: sin RVC, fallos de TTS/LLM,
+    errores a mitad de respuesta y respuestas sin deltas."""
+
+    def setUp(self):
+        import tempfile
+        import app as app_module
+        self.app_module = app_module
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.temp_dir = os.path.join(tmp.name, "temp")
+        self.static_dir = os.path.join(tmp.name, "static")
+        os.makedirs(self.temp_dir)
+        os.makedirs(self.static_dir)
+
+        def start(p):
+            mock = p.start()
+            self.addCleanup(p.stop)
+            return mock
+
+        start(patch.object(app_module.config, "TEMP_DIR", self.temp_dir))
+        start(patch.object(app_module.config, "STATIC_DIR", self.static_dir))
+        start(patch.object(app_module.config, "USE_RVC", False))
+        start(patch.object(app_module.config, "API_KEY", ""))
+        start(patch.object(app_module.database, "get_history", return_value=[]))
+        self.save_message = start(patch.object(app_module.database, "save_message"))
+        self.llm_cls = start(patch.object(app_module, "LLM"))
+        self.tts_process = start(patch.object(app_module.tts, "process"))
+        self.ffmpeg = start(patch.object(app_module.subprocess, "run"))
+
+        def fake_tts(_text, path):
+            with open(path, "wb") as f:
+                f.write(b"mp3")
+            return True
+
+        def fake_ffmpeg(cmd, **_kwargs):
+            with open(cmd[-1], "wb") as f:
+                f.write(b"wav")
+
+        self.tts_process.side_effect = fake_tts
+        self.ffmpeg.side_effect = fake_ffmpeg
+
+        was_enabled = app_module.limiter.enabled
+        app_module.limiter.enabled = False
+        self.addCleanup(setattr, app_module.limiter, "enabled", was_enabled)
+
+    def _set_deltas(self, generator_function):
+        self.llm_cls.return_value.stream_tool_loop.side_effect = lambda *a, **k: generator_function()
+
+    def _run(self):
+        with self.app_module.app.test_request_context("/"):
+            response = self.app_module._stream_llm_and_tts("hola", "sid")
+            events = [json.loads(line) for line in response.response]
+            response.close()
+        return events
+
+    def _saved(self, role):
+        return [c.args[2] for c in self.save_message.call_args_list if c.args[1] == role]
+
+    def test_stream_without_rvc_publishes_audio_directly(self):
+        def deltas():
+            yield "Hola po."
+            yield " Todo bien."
+        self._set_deltas(deltas)
+        events = self._run()
+        types = [e["type"] for e in events]
+        self.assertEqual(types[0], "message_start")
+        self.assertEqual(types[-1], "done")
+        self.assertIn("audio", types)
+        self.assertEqual("".join(e["text"] for e in events if e["type"] == "text_delta"),
+                         "Hola po. Todo bien.")
+        self.assertEqual(self._saved("assistant"), ["Hola po. Todo bien."])
+        self.assertEqual(self._saved("user"), ["hola"])
+        self.assertEqual(os.listdir(self.temp_dir), [])
+        self.assertEqual(len(os.listdir(self.static_dir)), len([e for e in events if e["type"] == "audio"]))
+
+    def test_tts_failure_emits_error_but_keeps_text_and_finishes(self):
+        def deltas():
+            yield "Hola po."
+        self._set_deltas(deltas)
+        self.tts_process.side_effect = lambda *_a: False
+        events = self._run()
+        types = [e["type"] for e in events]
+        self.assertIn("error", types)
+        self.assertNotIn("audio", types)
+        self.assertEqual(types[-1], "done")
+        self.assertEqual(self._saved("assistant"), ["Hola po."])
+        self.assertEqual(os.listdir(self.static_dir), [])
+
+    def test_llm_failure_before_any_text_uses_fallback_message(self):
+        def deltas():
+            raise RuntimeError("boom")
+            yield  # pragma: no cover
+        self._set_deltas(deltas)
+        events = self._run()
+        spoken = "".join(e["text"] for e in events if e["type"] == "text_delta")
+        self.assertIn("Se me trabó el cerebro", spoken)
+        self.assertEqual(events[-1]["type"], "done")
+        self.assertIn("Se me trabó el cerebro", self._saved("assistant")[0])
+
+    def test_llm_failure_midway_keeps_partial_text(self):
+        def deltas():
+            yield "Hola po."
+            raise RuntimeError("se cortó")
+        self._set_deltas(deltas)
+        events = self._run()
+        spoken = "".join(e["text"] for e in events if e["type"] == "text_delta")
+        self.assertEqual(spoken, "Hola po.")
+        self.assertNotIn("Se me trabó el cerebro", spoken)
+        self.assertEqual(self._saved("assistant"), ["Hola po."])
+        self.assertEqual(events[-1]["type"], "done")
+
+    def test_final_text_without_deltas_is_still_sent_and_spoken(self):
+        def deltas():
+            return "Listo."
+            yield  # pragma: no cover
+        self._set_deltas(deltas)
+        events = self._run()
+        self.assertEqual([e["text"] for e in events if e["type"] == "text_delta"], ["Listo."])
+        self.assertIn("audio", [e["type"] for e in events])
+        self.assertEqual(self._saved("assistant"), ["Listo."])
+
+    def test_stream_route_returns_ndjson_and_rejects_empty_text(self):
+        def deltas():
+            yield "Hola po."
+        self._set_deltas(deltas)
+        with self.app_module.app.test_client() as client:
+            ok = client.post("/text?stream=1", json={"text": "hola"})
+            self.assertEqual(ok.status_code, 200)
+            self.assertEqual(ok.mimetype, "application/x-ndjson")
+            self.assertEqual(json.loads(ok.get_data(as_text=True).splitlines()[0])["type"], "message_start")
+            empty = client.post("/text?stream=1", json={"text": "   "})
+            self.assertEqual(empty.status_code, 400)
+
+    def test_chunker_edge_cases(self):
+        from app import _split_text_for_tts
+        self.assertEqual(_split_text_for_tts("   "), [""])
+        self.assertEqual([len(c) for c in _split_text_for_tts("x" * 500, max_chars=200)], [200, 200, 100])
+
+
 if __name__ == "__main__":
     unittest.main()
